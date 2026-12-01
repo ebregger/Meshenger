@@ -155,11 +155,69 @@ class BleDiscoveryService {
     );
   }
 
+  /// The offer peer already has rows it authored. Keep the urgent slots for
+  /// messages it could still need, including live rows from other peers.
+  static Future<Map<String, dynamic>> urgentHandshakeNewest(
+    DatabaseService db,
+    String? peerId,
+  ) => db.getNewestRowsChangeset(maxRows: 8, excludeMessageWriter: peerId);
+
+  /// Add a bounded recent-window repair slice to an existing urgent handshake.
+  /// Keep the newest rows first and fall back to the original frame at the
+  /// existing byte cap. Repair-only rounds still handle whole-history gaps.
+  static Future<List<int>> encodeUrgentWindowFrame(
+    DatabaseService db,
+    Map<String, dynamic> envelope, {
+    required String dataKey,
+    required String? peerId,
+    required List<int>? remoteBuckets,
+  }) async {
+    List<int> encode() => zlib.encode(utf8.encode(jsonEncode(envelope)));
+
+    if (peerId == null ||
+        peerId.isEmpty ||
+        remoteBuckets?.length != DatabaseService.fingerprintBucketCount) {
+      return encode();
+    }
+
+    final newest = envelope[dataKey] as Map<String, dynamic>;
+    final newestMessages = newest['messages'] as List? ?? const [];
+    if (newestMessages.isEmpty) return encode();
+    final newestIds = {
+      for (final row in newestMessages) (row as Map)['msg_id'] as String,
+    };
+    final repair = await db.getRowsForMismatchedBuckets(
+      remoteBuckets!,
+      maxRows: urgentRepairRows,
+      peerKey: peerId,
+      urgentMessageIds: newestIds,
+    );
+    final repairMessages = repair['messages'] as List?;
+    if (repairMessages == null || repairMessages.isEmpty) return encode();
+
+    envelope[dataKey] = <String, dynamic>{
+      ...newest,
+      'messages': [...newestMessages, ...repairMessages],
+    };
+    envelope[piggybackRepairIdsKey] = [
+      for (final row in repairMessages) (row as Map)['msg_id'] as String,
+    ];
+    final mixed = encode();
+    if (mixed.length <= maxOfferPushBytes) return mixed;
+    envelope[dataKey] = newest;
+    envelope.remove(piggybackRepairIdsKey);
+    return encode();
+  }
+
   /// Envelope flag on a payload that carries gap-fill rows. Those rows are old
   /// history the receiver was missing, not new messages, so the receiver does
   /// not relay them onward as urgent pushes; its neighbors catch up through
   /// their own handshakes.
   static const String repairFlagKey = 'repair';
+
+  /// Optional relay hint. Older peers still merge the same CRDT rows.
+  static const String piggybackRepairIdsKey = 'repair_ids';
+  static const int urgentRepairRows = 4;
 
   /// Keep BLE payloads under the GATT transfer budget by preferring newest rows.
   static Map<String, dynamic> shrinkChangesetForBle(
@@ -1969,7 +2027,7 @@ class BleDiscoveryService {
         // just received; ordered catch-up still fills older gaps.
         ourChangeset = await traceUrgentStage(
           'newest_rows',
-          () => db.getNewestRowsChangeset(maxRows: 8),
+          () => urgentHandshakeNewest(db, resolvedPeer),
         );
       } else if (priorBuckets != null && priorBuckets.isNotEmpty) {
         // Prefer bucket gap-fill — newest-N cannot heal stranded rows once they
@@ -2091,7 +2149,15 @@ class BleDiscoveryService {
         'initiator_data': ourChangeset,
       };
       final encodeTimer = Stopwatch()..start();
-      var payload = zlib.encode(utf8.encode(jsonEncode(offerEnvelope)));
+      var payload = forceNewestPush
+          ? await encodeUrgentWindowFrame(
+              db,
+              offerEnvelope,
+              dataKey: 'initiator_data',
+              peerId: resolvedPeer,
+              remoteBuckets: priorBuckets,
+            )
+          : zlib.encode(utf8.encode(jsonEncode(offerEnvelope)));
       if (forceNewestPush) {
         _traceUrgentFlow(
           'URGENT_SYNC_STAGE',
@@ -2118,7 +2184,7 @@ class BleDiscoveryService {
             'fps-only (${payload.length} bytes; peer=$resolvedPeer)',
           );
         } else {
-          final rowCounts = ourChangeset.map(
+          final rowCounts = (offerEnvelope['initiator_data'] as Map).map(
             (t, rows) => MapEntry(t, (rows as List).length),
           );
           debugPrint(
@@ -2127,7 +2193,7 @@ class BleDiscoveryService {
           );
         }
       } else {
-        final rowCounts = ourChangeset.map(
+        final rowCounts = (offerEnvelope['initiator_data'] as Map).map(
           (t, rows) => MapEntry(t, (rows as List).length),
         );
         final deepMode = deepFields.containsKey(DeepCatchup.bucketsKey)

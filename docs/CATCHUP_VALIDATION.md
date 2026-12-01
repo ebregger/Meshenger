@@ -73,3 +73,40 @@ The reverse signed Android 9 receiver check is pending Android 15 being unlocked
 The corrected code passed [hosted CI](https://github.com/ebregger/Meshenger/actions/runs/37258781780), including Flutter analysis, 161 Flutter tests, the debug APK build, 9 Kotlin tests, release lint and 73 Python tooling tests. Both isolated debug and release APKs have verified package IDs and release-key signatures; their exact hashes are in the validation record.
 
 Long unplugged Doze, battery restrictions, non-Pixel OEMs and Android 12/12L remain separate publication gates. No release or tag has been published.
+
+## Deterministic burst fairness check
+
+The fixture uses two independent SQLite CRDT databases, production offer/reply payload selection, and the chunked fake BLE peer. It starts with 160 shared rows and two disjoint 24-row gaps below both peers' observed version-vector frontiers. Each side writes six messages per one-second round for 45 rounds. The fake link drops an offer mid-frame at round 11, remains disconnected through round 14, and reconnects at round 15. The model runs one offer/reply per connected round and polls exact opposite-peer database IDs 250 ms after the tick. Both runs use the same schedule, including ordinary repair rounds after the burst. The seed and frontier anchor rows are outside the 588 measured receipts.
+
+| Metric | Baseline `3f0cd4f` | Candidate |
+| --- | ---: | ---: |
+| Eventual exact receipts | 588/588 | 588/588 |
+| Early-gap receipts by end of burst | 0/48 | 48/48 |
+| Live receipts by end of burst | 412/540 | 508/540 |
+| First / last early-gap receipt (s from gap start) | 46.25 / 46.25 | 1.25 / 17.25 |
+| Full workload recovery (s from gap start / reconnect) | 59.25 / 44.25 | 46.25 / 31.25 |
+| Live p95 (s, both directions) | 43.25 | 32.25 |
+| Live p95 (s, A→B / B→A) | 34.25 / 44.25 | 33.25 / 32.25 |
+| Oldest pending age at round 20 / 45 (s) | 20.25 / 45.25 | 9.25 / 34.25 |
+| Fake link connections / interrupted frames | 2 / 1 | 2 / 1 |
+
+The regression fails under baseline newest-first selection at the burst-end early-gap assertion. The candidate keeps eight newest slots, skips echoing the destination's own writes in those slots, and adds at most four recent-window repair messages to the same frame. When a fingerprint identifies a single candidate, one repair slot can go to it. The remaining slots advance through older candidates across turns, even if writes change the matching buckets. An oversized mixed frame falls back to the original newest payload and the existing 48 KiB limit. The optional `repair_ids` relay hint lets updated receivers merge all rows and queue an urgent relay only for live rows. Legacy receivers can read the existing offer and delta fields and ignore the hint.
+
+These are simulated seconds and a scripted connection lifecycle. The fixture exercises payload selection and exact receipt accounting. Android timing, BLE airtime, connection churn, and recovery beyond the recent window need device validation. At the end of the candidate burst, 32 of the writes queued during the interruption still needed ordinary repair. Every write made during a connected round arrived on that round.
+
+```powershell
+New-Item -ItemType Directory -Path build -Force | Out-Null
+flutter test test/burst_catchup_fairness_test.dart --dart-define=CATCHUP_TRANSCRIPT=true -r expanded > build/catchup-candidate.txt
+python -m tools.summarize_fake_catchup build/catchup-candidate.txt
+```
+
+For the paired baseline, run only the bidirectional fixture (`--plain-name 'bidirectional urgent traffic'`) with `urgentHandshakeNewest` returning `db.getNewestRowsChangeset(maxRows: 8)` and `encodeUrgentWindowFrame` compressing the original envelope directly. Those are the baseline handshake payload choices. Save the transcript even when the fairness assertion fails. The [paired measurement record](benchmarks/catchup-fairness.json) includes oldest pending age for every round. A null age marks a fully drained queue.
+
+### Pending physical acceptance
+
+Run the baseline and candidate on the same phones, with the same placement, foreground state, and send cadence. For each revision, build the isolated debug APK using `flutter build apk --debug`, then from `android/` run `.\gradlew.bat :app:assembleDebug -PmeshengerBenchmark=true --console=plain`. Confirm the APK package is `com.bregger.edison.meshenger.benchmark` before installing. Use disposable histories and keep traces and phone identifiers in gitignored `build/`. If the test API is blocked on Android 15, use the benchmark UID procedure above and restore its original policy at the end.
+
+1. **Two phones, A and B.** Seed 300 shared messages with `python stress_test.py --messages 300 --devices <A>,<B>`. Verify identical exact IDs using `GET /messages` on both. Turn Bluetooth off on both and stop both benchmark apps. Use `tools.gap_catchup.pull_db` to copy the stopped databases and preserve their backups. Use `punch_gap(copy, 24, "oldest", 1, block_index)` with block indexes 0 for A and 1 for B, then `push_db` to install the modified copies. Relaunch both benchmark apps with Bluetooth still off. Use `forward_ports` and `message_ids` to verify exactly 24 expected IDs absent on each side and that the sets are disjoint.
+2. **Start sends and induce one outage.** Begin alternating A and B for 1,000 `POST /send` requests with unique tags and a 300 ms delay between requests. Record request start and returned `msgId`. Start both radios immediately after the first pair of accepted writes. Continue sending while concurrently polling both `GET /messages` endpoints every two seconds, using `tools.stress_console.poll_receipt_status` for live IDs and set differences for the 48 removed IDs. After the 250th accepted write, turn Bluetooth off on B for five seconds, then back on, with sends continuing throughout. Log both transition times and use app BLE traces to confirm an active link dropped and reconnected. Repeat the trial if the toggle missed an active link.
+3. **Drain and compare.** Poll for up to 300 seconds after the last send. Require every original ID and every accepted new ID on both phones. Record time from radio re-enable to the last missing receipt, oldest pending age over time, live p95 by direction, send errors and GATT connection attempts/failures. Count the commanded outage separately. Compare baseline and candidate at the same cadence. Check that the candidate advances old receipts during the burst without worse live p95 or increased connection churn.
+4. **Three phones, A–B–C.** Position the phones so A and C each see B directly and neither sees the other directly. Confirm this using `GET /peers` and BLE traces before and during the trial. Repeat the 300-message seed with all three devices, verify equal exact IDs, turn off all three radios, then remove disjoint 24-ID blocks on A and C with the same stopped-database procedure. Keep B's complete copy. Alternate the 1,000 sends between A and C, poll all three phones, and turn all three radios back on after the first accepted pair. Toggle **B** off for five seconds after write 250 while A and C keep sending. Require exact recovery on all three with the same receipt, latency and connection comparisons. Repeat with legacy B and candidate A/C to check upgrade interoperability and relay behavior.
