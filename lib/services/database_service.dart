@@ -448,10 +448,7 @@ class DatabaseService {
     await collect('messages', 'msg_id');
     await collect('users', 'mesh_node_id');
     await collect('bitmap_chunks', "file_id || ':' || chunk_index");
-    rows.sort((a, b) {
-      final byHlc = b.hlc.compareTo(a.hlc);
-      return byHlc != 0 ? byHlc : a.id.compareTo(b.id);
-    });
+    rows.sort(_newestDigestRowFirst);
     final window = rows.length > _windowRows
         ? rows.sublist(0, _windowRows)
         : rows;
@@ -460,6 +457,11 @@ class DatabaseService {
       _windowRevision = revision;
     }
     return window;
+  }
+
+  static int _newestDigestRowFirst(_DigestRow a, _DigestRow b) {
+    final byHlc = b.hlc.compareTo(a.hlc);
+    return byHlc != 0 ? byHlc : a.id.compareTo(b.id);
   }
 
   static Uint8List _packBuckets(List<int> xors) {
@@ -539,6 +541,7 @@ class DatabaseService {
   }
 
   final Map<String, _RepairCursor> _repairCursors = {};
+  final Map<String, _DigestRow> _urgentRepairAfter = {};
 
   /// Orders the rows that sit in buckets the peer disagrees with, putting the
   /// ones it is certainly missing first.
@@ -634,10 +637,13 @@ class DatabaseService {
 
   /// Recent-window rows in buckets whose XOR digest differs from
   /// [remoteBuckets]. Bounded by [recentWindowRows] however long history is.
+  /// With [urgentMessageIds], select only chat rows outside the urgent slice
+  /// and use a separate cursor so live writes cannot reset its position.
   Future<Map<String, dynamic>> getRowsForMismatchedBuckets(
     List<int> remoteBuckets, {
     int maxRows = 150,
     String peerKey = '',
+    Set<String>? urgentMessageIds,
   }) async {
     await init();
     final local = decodeBucketFingerprints(await getBucketFingerprintBlob());
@@ -647,10 +653,43 @@ class DatabaseService {
     for (final row in await _recentWindow()) {
       if (row.id.isEmpty) continue;
       if (row.table != 'messages' && row.table != 'users') continue;
+      if (urgentMessageIds != null &&
+          (row.table != 'messages' || urgentMessageIds.contains(row.id))) {
+        continue;
+      }
       if (!bad.contains(rowFingerprint(row.id) % fingerprintBucketCount)) {
         continue;
       }
       candidates.add(row);
+    }
+    if (urgentMessageIds != null) {
+      if (candidates.isEmpty || maxRows <= 0) return {};
+      // Use one slot for an exact one-row fingerprint difference when
+      // available. Rotate the remaining slots even as live writes change which
+      // buckets differ, so roughly matching buckets still get a turn.
+      final exactIndex = maxRows > 1
+          ? candidates.indexWhere((row) {
+              final fingerprint = rowFingerprint(row.id);
+              final bucket = fingerprint % fingerprintBucketCount;
+              return bucket < remoteBuckets.length &&
+                  (local[bucket] ^ remoteBuckets[bucket]) == fingerprint;
+            })
+          : -1;
+      final exact = exactIndex < 0 ? null : candidates.removeAt(exactIndex);
+      final ids = <String>[if (exact != null) exact.id];
+      final after = _urgentRepairAfter[peerKey];
+      final start = after == null
+          ? 0
+          : candidates.indexWhere(
+              (row) => _newestDigestRowFirst(row, after) > 0,
+            );
+      final offset = start < 0 ? 0 : start;
+      for (var i = 0; ids.length < maxRows && i < candidates.length; i++) {
+        final row = candidates[(offset + i) % candidates.length];
+        ids.add(row.id);
+        _urgentRepairAfter[peerKey] = row;
+      }
+      return _rowsForIds(messageIds: ids, userNodeIds: const []);
     }
     final picked = _pickRepairRows(
       'w:$peerKey',
@@ -886,9 +925,13 @@ class DatabaseService {
   /// Prefers `messages` so urgent push-on-write spends the row budget on chat, not profiles.
   Future<Map<String, dynamic>> getNewestRowsChangeset({
     int maxRows = 40,
+    String? excludeMessageWriter,
   }) async {
     await init();
     final limit = maxRows < 0 ? 0 : maxRows;
+    final writerFilter = excludeMessageWriter == null
+        ? ''
+        : 'AND node_id IS NOT ?2 ';
     // Read only rows that can fit in the outgoing page. Fetching and sorting
     // every CRDT row in Dart made each urgent push slower as chat history grew.
     // Keep one bounded query per table because message rows retain priority
@@ -898,8 +941,9 @@ class DatabaseService {
         'messages': (
           'SELECT * FROM messages WHERE is_deleted = 0 '
               "AND COALESCE(text_content, '') != '' "
+              '$writerFilter'
               'ORDER BY hlc DESC LIMIT ?1',
-          [limit],
+          [limit, ?excludeMessageWriter],
         ),
         'users': (
           'SELECT * FROM users WHERE is_deleted = 0 '
