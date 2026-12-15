@@ -344,7 +344,7 @@ class ChatActions extends StateNotifier<int> {
     );
     debugPrint('📤 SAVING LOCAL MESSAGE: ${message.msgId}');
     traceBenchmarkMessage(message.msgId, 'CREATED');
-    await db.upsertTextMessage(
+    final row = await db.upsertTextMessageWithRow(
       message,
       conversationId: conversationId,
       recipientNodeId: recipient,
@@ -352,12 +352,13 @@ class ChatActions extends StateNotifier<int> {
     );
     messageDeliveryTracker.noteLocalSend(message.msgId);
     traceBenchmarkMessage(message.msgId, 'STORED');
-    // Push to known BLE neighbors immediately — don't wait for scan/ADV.
-    debugPrint(
-      '🚀 [CHAT] local write done — invoking sync hook '
-      '(hook=${onLocalCrdtWrite != null})',
-    );
-    onLocalCrdtWrite?.call(message.msgId);
+    // Push to known Bluetooth neighbors immediately — don't wait for scan/ADV.
+    final rowHook = onLocalCrdtRowWritten;
+    if (rowHook != null) {
+      rowHook('messages', row);
+    } else {
+      onLocalCrdtWrite?.call(message.msgId);
+    }
     return message.msgId;
   }
 

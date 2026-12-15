@@ -83,6 +83,12 @@ class DatabaseService {
       final docsDir = await getApplicationDocumentsDirectory();
       final dbPath = '${docsDir.path}/mesh_network.db';
       final database = await SqliteCrdt.open(dbPath);
+      try {
+        await database.query('PRAGMA journal_mode = WAL');
+        await database.query('PRAGMA synchronous = NORMAL');
+        await database.query('PRAGMA temp_store = MEMORY');
+        await database.query('PRAGMA cache_size = -8000');
+      } catch (_) {}
       _db = database;
       _closeDatabase = database.close;
     }
@@ -1137,9 +1143,6 @@ class DatabaseService {
   }
 
   /// Merges a CRDT changeset (from peer sync) into the local store.
-  ///
-  /// Round-trips through JSON + [_decodeChangeset] so `hlc` / `modified` become
-  /// [Hlc] instances — required by [Crdt.validateChangeset].
   Future<void> mergeSyncChangeset(
     Map<String, dynamic> incoming, {
     void Function(String stage, int elapsedUs)? onStage,
@@ -1160,7 +1163,7 @@ class DatabaseService {
       final changeset = _withoutLocalBlanks(incoming);
 
       final decodeTimer = Stopwatch()..start();
-      final hydrated = _decodeChangeset(jsonEncode(changeset));
+      final hydrated = _hydrateChangesetInPlace(changeset);
       onStage?.call('decode', decodeTimer.elapsedMicroseconds);
 
       final mergeTimer = Stopwatch()..start();
@@ -1176,9 +1179,173 @@ class DatabaseService {
       }
     });
 
-    final settleTimer = Stopwatch()..start();
-    await Future<void>.delayed(const Duration(milliseconds: 100));
-    onStage?.call('settle_delay', settleTimer.elapsedMicroseconds);
+    onStage?.call('settle_delay', 0);
+  }
+
+  /// Single-pass fast merge for the v2 streaming engine: filters out rows we
+  /// already hold at the same or newer HLC, merges only genuinely new rows in
+  /// one transaction without JSON round-trips or settle sleeps, and returns
+  /// the newly accepted live rows ready for immediate multi-hop relay.
+  Future<MergeFastResult> mergeFastChangeset(
+    Map<String, dynamic> incoming,
+  ) async {
+    MeshPayloadLimits.validateChangeset(incoming);
+    await init();
+    final sanitized = _withoutLocalBlanks(incoming);
+    if (sanitized.isEmpty) {
+      return const MergeFastResult(
+        newMessages: <Map<String, dynamic>>[],
+        newUsers: <Map<String, dynamic>>[],
+        changedAny: false,
+      );
+    }
+
+    return _mutate(() async {
+      final toMerge = <String, List<Map<String, Object?>>>{};
+      final newMessages = <Map<String, dynamic>>[];
+      final newUsers = <Map<String, dynamic>>[];
+
+      Future<List<Map<String, dynamic>>> filterNewer(
+        String table,
+        String idColumn,
+        List<dynamic> rows,
+      ) async {
+        final byId = <String, Map<String, dynamic>>{};
+        final extra = <Map<String, dynamic>>[];
+        for (final raw in rows) {
+          if (raw is! Map) continue;
+          final map = Map<String, dynamic>.from(
+            raw.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          final id = map[idColumn]?.toString() ?? '';
+          final hlc = map['hlc']?.toString() ?? '';
+          if (id.isEmpty || hlc.isEmpty) {
+            extra.add(map);
+            continue;
+          }
+          final prev = byId[id];
+          if (prev == null ||
+              hlc.compareTo(prev['hlc']?.toString() ?? '') > 0) {
+            byId[id] = map;
+          }
+        }
+        final newer = <Map<String, dynamic>>[...extra];
+        final ids = byId.keys.toList(growable: false);
+        for (var start = 0; start < ids.length; start += 300) {
+          final chunk = ids.sublist(
+            start,
+            start + 300 > ids.length ? ids.length : start + 300,
+          );
+          final marks = List.filled(chunk.length, '?').join(',');
+          final existing = await _crdt.query(
+            'SELECT $idColumn AS id, hlc FROM $table WHERE $idColumn IN ($marks)',
+            chunk,
+          );
+          final local = <String, String>{
+            for (final row in existing)
+              if (row['id'] != null && row['hlc'] != null)
+                row['id'].toString(): row['hlc'].toString(),
+          };
+          for (final id in chunk) {
+            final candidate = byId[id]!;
+            final mine = local[id];
+            final candHlc = candidate['hlc']?.toString() ?? '';
+            if (mine == null || candHlc.compareTo(mine) > 0) {
+              newer.add(candidate);
+            }
+          }
+        }
+        return newer;
+      }
+
+      final msgRows = sanitized['messages'];
+      if (msgRows is List && msgRows.isNotEmpty) {
+        final newerMsgs = await filterNewer('messages', 'msg_id', msgRows);
+        if (newerMsgs.isNotEmpty) {
+          toMerge['messages'] = _hydrateRowList(newerMsgs);
+          for (final row in newerMsgs) {
+            final del = row['is_deleted'];
+            final isDel = del == 1 || del == true || del?.toString() == '1';
+            if (!isDel && (row['text_content']?.toString() ?? '').isNotEmpty) {
+              newMessages.add(row);
+            }
+          }
+        }
+      }
+
+      final userRows = sanitized['users'];
+      if (userRows is List && userRows.isNotEmpty) {
+        final newerUsers = await filterNewer('users', 'mesh_node_id', userRows);
+        if (newerUsers.isNotEmpty) {
+          toMerge['users'] = _hydrateRowList(newerUsers);
+          for (final row in newerUsers) {
+            final del = row['is_deleted'];
+            final isDel = del == 1 || del == true || del?.toString() == '1';
+            if (!isDel) newUsers.add(row);
+          }
+        }
+      }
+
+      final bitmapRows = sanitized['bitmap_chunks'];
+      if (bitmapRows is List && bitmapRows.isNotEmpty) {
+        toMerge['bitmap_chunks'] = _hydrateRowList(bitmapRows);
+      }
+
+      if (toMerge.isEmpty) {
+        return const MergeFastResult(
+          newMessages: <Map<String, dynamic>>[],
+          newUsers: <Map<String, dynamic>>[],
+          changedAny: false,
+        );
+      }
+
+      _markDatabaseHashDirty();
+      _invalidateVersionVectorCache();
+      await _crdt.merge(_castChangeset(toMerge));
+      if (toMerge.containsKey('messages')) {
+        await _scrubMergedDeletedRows(sanitized['messages']);
+      }
+      _markDatabaseHashDirty();
+      _invalidateVersionVectorCache();
+      return MergeFastResult(
+        newMessages: newMessages,
+        newUsers: newUsers,
+        changedAny: true,
+      );
+    });
+  }
+
+  /// Hydrates `hlc` / `modified` fields directly into [Hlc] objects without
+  /// re-serializing the entire changeset through JSON.
+  Map<String, dynamic> _hydrateChangesetInPlace(Map<String, dynamic> source) {
+    final out = <String, dynamic>{};
+    for (final entry in source.entries) {
+      final rowsRaw = entry.value;
+      if (rowsRaw is! List) {
+        out[entry.key] = rowsRaw;
+        continue;
+      }
+      out[entry.key] = _hydrateRowList(rowsRaw);
+    }
+    return out;
+  }
+
+  List<Map<String, Object?>> _hydrateRowList(List<dynamic> rowsRaw) {
+    final hydrated = <Map<String, Object?>>[];
+    for (final row in rowsRaw) {
+      if (row is! Map) continue;
+      final rowMap = Map<String, Object?>.from(
+        row.map((k, v) => MapEntry(k.toString(), v as Object?)),
+      );
+      for (final key in const ['hlc', 'modified']) {
+        final v = rowMap[key];
+        if (v is String && v.isNotEmpty) {
+          rowMap[key] = Hlc.parse(v);
+        }
+      }
+      hydrated.add(rowMap);
+    }
+    return hydrated;
   }
 
   /// True only when every row in [changeset] is a message or profile that the
@@ -1274,41 +1441,6 @@ class DatabaseService {
       }
     }
     return false;
-  }
-
-  /// Parses mesh sync JSON and restores hybrid logical clocks for CRDT merge.
-  Map<String, dynamic> _decodeChangeset(String jsonString) {
-    final decoded = jsonDecode(jsonString);
-    if (decoded is! Map) {
-      throw FormatException('Changeset root must be a JSON object');
-    }
-    final root = Map<String, dynamic>.from(decoded);
-    final out = <String, dynamic>{};
-
-    for (final tableEntry in root.entries) {
-      final table = tableEntry.key;
-      final rowsRaw = tableEntry.value;
-      if (rowsRaw is! List) {
-        out[table] = rowsRaw;
-        continue;
-      }
-      final hydratedRows = <Map<String, Object?>>[];
-      for (final row in rowsRaw) {
-        if (row is! Map) continue;
-        final rowMap = Map<String, Object?>.from(
-          row.map((k, v) => MapEntry(k.toString(), v as Object?)),
-        );
-        for (final key in const ['hlc', 'modified']) {
-          final v = rowMap[key];
-          if (v is String && v.isNotEmpty) {
-            rowMap[key] = Hlc.parse(v);
-          }
-        }
-        hydratedRows.add(rowMap);
-      }
-      out[table] = hydratedRows;
-    }
-    return out;
   }
 
   Future<void> upsertNodeProfile(NodeProfile value) async {
@@ -1446,37 +1578,74 @@ class DatabaseService {
     String recipientNodeId = '',
     String contentEncoding = 'plain',
   }) async {
-    await init();
-    await _executeLocalWrite(
-      '''
-      INSERT INTO messages (
-        msg_id,
-        origin_node_id,
-        text_content,
-        timestamp,
-        conversation_id,
-        recipient_node_id,
-        content_encoding
-      )
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-      ON CONFLICT(msg_id) DO UPDATE SET
-        origin_node_id = excluded.origin_node_id,
-        text_content = excluded.text_content,
-        timestamp = excluded.timestamp,
-        conversation_id = excluded.conversation_id,
-        recipient_node_id = excluded.recipient_node_id,
-        content_encoding = excluded.content_encoding
-      ''',
-      [
-        value.msgId,
-        value.originNodeId,
-        value.textContent,
-        value.timestamp.toInt(),
-        conversationId,
-        recipientNodeId,
-        contentEncoding,
-      ],
+    await upsertTextMessageWithRow(
+      value,
+      conversationId: conversationId,
+      recipientNodeId: recipientNodeId,
+      contentEncoding: contentEncoding,
     );
+  }
+
+  /// Stores a local message and returns its exact CRDT wire row in memory so
+  /// the v2 broadcaster can push it immediately without re-querying SQLite.
+  Future<Map<String, dynamic>> upsertTextMessageWithRow(
+    TextMessage value, {
+    String conversationId = '',
+    String recipientNodeId = '',
+    String contentEncoding = 'plain',
+  }) async {
+    await init();
+    late final String publishedHlc;
+    late final String writerNodeId;
+    await _mutate(() async {
+      _markDatabaseHashDirty();
+      await _crdt.execute(
+        '''
+        INSERT INTO messages (
+          msg_id,
+          origin_node_id,
+          text_content,
+          timestamp,
+          conversation_id,
+          recipient_node_id,
+          content_encoding
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(msg_id) DO UPDATE SET
+          origin_node_id = excluded.origin_node_id,
+          text_content = excluded.text_content,
+          timestamp = excluded.timestamp,
+          conversation_id = excluded.conversation_id,
+          recipient_node_id = excluded.recipient_node_id,
+          content_encoding = excluded.content_encoding
+        ''',
+        [
+          value.msgId,
+          value.originNodeId,
+          value.textContent,
+          value.timestamp.toInt(),
+          conversationId,
+          recipientNodeId,
+          contentEncoding,
+        ],
+      );
+      publishedHlc = _crdt.canonicalTime.toString();
+      writerNodeId = _crdt.nodeId;
+      _recordLocalWriteHlc(publishedHlc);
+    });
+    return <String, dynamic>{
+      'msg_id': value.msgId,
+      'origin_node_id': value.originNodeId,
+      'text_content': value.textContent,
+      'timestamp': value.timestamp.toInt(),
+      'conversation_id': conversationId,
+      'recipient_node_id': recipientNodeId,
+      'content_encoding': contentEncoding,
+      'is_deleted': 0,
+      'hlc': publishedHlc,
+      'node_id': writerNodeId,
+      'modified': publishedHlc,
+    };
   }
 
   /// Notice row that says "this author deleted the chat up to here". Other
@@ -2098,4 +2267,20 @@ class DeepDigest {
   const DeepDigest(this.hash, this.buckets);
   final int hash;
   final Uint8List buckets;
+}
+
+/// Result of [DatabaseService.mergeFastChangeset] containing newly accepted
+/// live records so the v2 sync engine can immediately relay them onward.
+class MergeFastResult {
+  const MergeFastResult({
+    required this.newMessages,
+    required this.newUsers,
+    required this.changedAny,
+  });
+
+  final List<Map<String, dynamic>> newMessages;
+  final List<Map<String, dynamic>> newUsers;
+  final bool changedAny;
+
+  bool get hasNewLiveRows => newMessages.isNotEmpty || newUsers.isNotEmpty;
 }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
@@ -26,9 +27,13 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.util.UUID
 
-/** Filtered discovery only; MainActivity continues to own the GATT transport. */
+/** Filtered discovery only; MeshTransportManager owns the v2 Bluetooth transport. */
 @SuppressLint("MissingPermission")
-class NativeBleRadio(private val activity: Activity, private val serviceUuid: UUID) : EventChannel.StreamHandler {
+class NativeBleRadio(
+  private val activity: Activity,
+  private val serviceUuid: UUID,
+  private val onDeviceScanned: ((BluetoothDevice) -> Unit)? = null,
+) : EventChannel.StreamHandler {
   private val handler = Handler(Looper.getMainLooper())
   private val adapter get() = (activity.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
   private var events: EventChannel.EventSink? = null
@@ -94,7 +99,7 @@ class NativeBleRadio(private val activity: Activity, private val serviceUuid: UU
     }
   }
 
-  fun startScan(result: MethodChannel.Result) {
+  fun startScan(result: MethodChannel.Result, balanced: Boolean = false) {
     stopScan()
     if (closed) {
       result.error("RADIO_CLOSED", "Radio activity was destroyed", null)
@@ -137,8 +142,13 @@ class NativeBleRadio(private val activity: Activity, private val serviceUuid: UU
       }
       scanner = activeScanner
       callback = activeCallback
+      val scanMode = if (balanced) {
+        ScanSettings.SCAN_MODE_BALANCED
+      } else {
+        ScanSettings.SCAN_MODE_LOW_LATENCY
+      }
       val settings = ScanSettings.Builder()
-        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+        .setScanMode(scanMode)
         .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
         .setReportDelay(0)
       if (Build.VERSION.SDK_INT >= 26) {
@@ -169,6 +179,7 @@ class NativeBleRadio(private val activity: Activity, private val serviceUuid: UU
       if (callback !== source || closed) return@post
       try {
         val results = observations.map { observation ->
+          onDeviceScanned?.invoke(observation.device)
           val record = observation.scanRecord
           val manufacturers = mutableMapOf<Int, ByteArray>()
           record?.manufacturerSpecificData?.let { data ->

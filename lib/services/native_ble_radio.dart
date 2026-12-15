@@ -97,7 +97,10 @@ class NativeBleRadio {
 
   Future<MeshAdapterState> adapterState() async =>
       _state(await _methods.invokeMethod<String>('adapter_state'));
-  Future<void> startScan() => _methods.invokeMethod<void>('start_scan');
+  Future<void> startScan({bool balanced = false}) => _methods.invokeMethod<void>(
+        'start_scan',
+        balanced ? const <String, Object?>{'balanced': true} : null,
+      );
   Future<void> stopScan() => _methods.invokeMethod<void>('stop_scan');
   Future<void> turnOn() =>
       _methods.invokeMethod<void>('request_bluetooth_enable');

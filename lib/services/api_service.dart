@@ -8,7 +8,6 @@ import '../providers/chat_provider.dart';
 import '../providers/database_provider.dart';
 import '../providers/identity_provider.dart';
 import '../providers/ble_network_provider.dart';
-import '../services/native_mesh_service.dart';
 import '../services/local_write_hook.dart';
 import '../services/ui_debug_snapshot.dart';
 
@@ -84,7 +83,8 @@ class ApiService {
                 body['text']?.toString() ?? 'Stress Test Message Ping!';
 
             final chatActions = container.read(chatActionsProvider.notifier);
-            final hasChatSyncHook = onLocalCrdtWrite != null;
+            final hasChatSyncHook =
+                onLocalCrdtRowWritten != null || onLocalCrdtWrite != null;
             final messageId = await chatActions.sendMessage(
               text,
               conversationId: body['conversationId']?.toString() ?? '',
@@ -155,16 +155,34 @@ class ApiService {
             await container.read(bleNetworkProvider.notifier).startScanning();
             _respond(request, 200, {'status': 'scan_resumed'});
           } else if (path == '/reset_ble' && request.method == 'POST') {
-            // Closes and reopens the GATT server to flush leaked connection slots.
-            // Android allows ~7 concurrent GATT server connections; after extended
-            // testing they fill up and new clients can't connect until this is called.
-            await NativeMeshService().resetServer();
-            // IMPORTANT: Restart the GATT pipeline using the persistent provider so it binds
-            // the new GATT slots and broadcasts the exact 8-byte payload again with our node ID suffix!
             await container
                 .read(bleNetworkProvider.notifier)
-                .startAdvertising();
+                .resetTransportAndAdvertise();
             _respond(request, 200, {'status': 'ble_reset'});
+          } else if (path == '/transport_stats' && request.method == 'GET') {
+            final stats = await container
+                .read(bleNetworkProvider.notifier)
+                .getTransportStats();
+            _respond(request, 200, stats);
+          } else if (path == '/bench_link' && request.method == 'POST') {
+            final bodyStr = await utf8.decoder.bind(request).join();
+            var body = <String, dynamic>{};
+            if (bodyStr.isNotEmpty) {
+              try {
+                body = jsonDecode(bodyStr);
+              } catch (_) {}
+            }
+            final peerNodeId = body['peerNodeId']?.toString() ?? '';
+            final pingCount = (body['pingCount'] as num?)?.toInt() ?? 20;
+            final bulkBytes = (body['bulkBytes'] as num?)?.toInt() ?? 131072;
+            final report = await container
+                .read(bleNetworkProvider.notifier)
+                .runLinkBenchmark(
+                  peerNodeId: peerNodeId,
+                  pingCount: pingCount,
+                  bulkBytes: bulkBytes,
+                );
+            _respond(request, 200, report);
           } else {
             _respond(request, 404, {'error': 'Not found: $path'});
           }
