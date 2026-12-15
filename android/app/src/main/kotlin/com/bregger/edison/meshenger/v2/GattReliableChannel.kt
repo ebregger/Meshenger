@@ -29,6 +29,9 @@ class GattReliableChannel(
   private val retransmitBaseMs: Long = 150L,
   private val maxRetriesPerPacket: Int = 18,
   private val rxWindowCredits: Int = DEFAULT_RX_CREDITS,
+  private val keepaliveIntervalMs: Long = DEFAULT_KEEPALIVE_INTERVAL_MS,
+  private val deadLinkTimeoutMs: Long = DEFAULT_DEAD_LINK_TIMEOUT_MS,
+  private val maxConsecutiveRawTxFailures: Int = DEFAULT_MAX_CONSECUTIVE_RAW_TX_FAILURES,
 ) {
   companion object {
     const val PKT_DATA: Byte = 0x01
@@ -50,6 +53,9 @@ class GattReliableChannel(
     const val ACK_STRIDE = 5
     const val DELAYED_ACK_MS = 10L
     const val MAX_DLE_PACKET_BYTES = 495
+    const val DEFAULT_KEEPALIVE_INTERVAL_MS = 2_500L
+    const val DEFAULT_DEAD_LINK_TIMEOUT_MS = 6_000L
+    const val DEFAULT_MAX_CONSECUTIVE_RAW_TX_FAILURES = 160
 
     fun seqDiff(a: Int, b: Int): Int {
       val diff = (a - b) and 0xFFFF
@@ -112,6 +118,10 @@ class GattReliableChannel(
   private var ackDeadlineMs = Long.MAX_VALUE
   private var pendingPongToken: Int? = null
   private var pendingPingToken: Int? = null
+  @Volatile private var lastRxAtMs: Long = clockMs()
+  private var lastKeepaliveSentAtMs: Long = 0L
+  private var keepaliveSeq: Int = 1
+  private var consecutiveRawFailures: Int = 0
 
   // Diagnostics / telemetry counters.
   val bytesSent = AtomicLong(0)
@@ -129,6 +139,9 @@ class GattReliableChannel(
 
   fun start() {
     if (!closed.get()) {
+      val now = clockMs()
+      lastRxAtMs = now
+      lastKeepaliveSentAtMs = now
       txThread.start()
     }
   }
@@ -181,6 +194,7 @@ class GattReliableChannel(
   fun onPacketReceived(raw: ByteArray) {
     if (closed.get() || raw.isEmpty()) return
     val now = clockMs()
+    lastRxAtMs = now
     when (raw[0]) {
       PKT_DATA -> handleDataPacket(raw, now)
       PKT_ACK -> handleAckPacket(raw, now)
@@ -370,10 +384,30 @@ class GattReliableChannel(
       var sentInFlight: InFlightPacket? = null
       var isControl = false
       var waitMs = 250L
+      var failureReason: String? = null
 
       lock.withLock {
         if (closed.get()) return
         val now = clockMs()
+
+        // 0. Enforce dead-link RX timeout and schedule zero-overhead idle keepalive pings.
+        // Every received DATA, ACK, PING, or PONG refreshes [lastRxAtMs], so active links
+        // never emit extra keepalive traffic while silently-killed GATT servers are evicted
+        // cleanly within [deadLinkTimeoutMs].
+        if (deadLinkTimeoutMs > 0L && (now - lastRxAtMs) >= deadLinkTimeoutMs) {
+          if (closed.compareAndSet(false, true)) {
+            failureReason = "keepalive_timeout"
+          }
+          return@withLock
+        }
+        if (keepaliveIntervalMs > 0L &&
+          pendingPingToken == null &&
+          (now - lastRxAtMs) >= keepaliveIntervalMs &&
+          (now - lastKeepaliveSentAtMs) >= keepaliveIntervalMs
+        ) {
+          pendingPingToken = keepaliveSeq++
+          lastKeepaliveSentAtMs = now
+        }
 
         // 1. Control packets (ACK / PONG / PING) always go first.
         if (ackImmediate || (unackedRxPackets > 0 && now >= ackDeadlineMs)) {
@@ -425,14 +459,10 @@ class GattReliableChannel(
               retryPkt.timeoutRetries++
               cwnd = (cwnd / 2).coerceAtLeast(4)
               if (retryPkt.timeoutRetries >= maxRetriesPerPacket) {
-                closed.set(true)
-                lock.unlock()
-                try {
-                  onChannelFailed("retransmit_limit_exceeded")
-                } finally {
-                  lock.lock()
+                if (closed.compareAndSet(false, true)) {
+                  failureReason = "retransmit_limit_exceeded"
                 }
-                return
+                return@withLock
               }
             }
             retransmits.incrementAndGet()
@@ -493,6 +523,16 @@ class GattReliableChannel(
                 val ackWait = (ackDeadlineMs - now).coerceAtLeast(1L)
                 if (ackWait < wake) wake = ackWait
               }
+              if (keepaliveIntervalMs > 0L) {
+                val sinceRx = (lastRxAtMs + keepaliveIntervalMs) - now
+                val sincePing = (lastKeepaliveSentAtMs + keepaliveIntervalMs) - now
+                val pingWait = maxOf(sinceRx, sincePing).coerceAtLeast(1L)
+                if (pingWait < wake) wake = pingWait
+              }
+              if (deadLinkTimeoutMs > 0L) {
+                val deadWait = ((lastRxAtMs + deadLinkTimeoutMs) - now).coerceAtLeast(1L)
+                if (deadWait < wake) wake = deadWait
+              }
               waitMs = if (wake == Long.MAX_VALUE) 250L else wake.coerceIn(1L, 250L)
               try {
                 txSignal.await(waitMs, TimeUnit.MILLISECONDS)
@@ -504,13 +544,29 @@ class GattReliableChannel(
         }
       }
 
+      if (failureReason != null) {
+        onChannelFailed(failureReason!!)
+        return
+      }
+
       val pkt = packetToSend ?: continue
       val ok = try {
         sendRawPacket(pkt)
       } catch (_: Throwable) {
         false
       }
-      if (!ok && !closed.get()) {
+      if (ok) {
+        consecutiveRawFailures = 0
+      } else if (!closed.get()) {
+        consecutiveRawFailures++
+        if ((maxConsecutiveRawTxFailures > 0 && consecutiveRawFailures >= maxConsecutiveRawTxFailures) ||
+          (deadLinkTimeoutMs > 0L && (clockMs() - lastRxAtMs) >= deadLinkTimeoutMs)
+        ) {
+          if (closed.compareAndSet(false, true)) {
+            onChannelFailed("raw_tx_failed")
+          }
+          return
+        }
         if (!isControl) {
           // Transient BLE busy/queue full — back off briefly and immediately retry this packet.
           sentInFlight?.let { pktRef ->

@@ -70,6 +70,8 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
   Future<Map<String, dynamic>> getTransportStats() =>
       _transport.getTransportStats();
 
+  Map<String, dynamic> getTopologySnapshot() => _engine.getTopologySnapshot();
+
   Future<Map<String, dynamic>> runLinkBenchmark({
     required String peerNodeId,
     int pingCount = 20,
@@ -113,6 +115,15 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
         if (!direct.contains(id)) indirect.add(id);
       }
     }
+    final plan = _engine.currentTopologyPlan;
+    if (plan != null) {
+      for (final route in plan.indirectRoutes.values) {
+        final id = route.nodeId;
+        if (id != null && id.isNotEmpty && id != self && !direct.contains(id)) {
+          indirect.add(id);
+        }
+      }
+    }
     state = state.copyWith(
       directNeighborIds: direct,
       indirectNeighborIds: indirect,
@@ -121,6 +132,14 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
 
   String? _findRoute(String targetId, Set<String> directNodes) {
     if (directNodes.contains(targetId)) return null;
+    final plan = _engine.currentTopologyPlan;
+    if (plan != null) {
+      for (final route in plan.indirectRoutes.values) {
+        if (route.nodeId == targetId && route.nextHopNodeId != null) {
+          return route.nextHopNodeId;
+        }
+      }
+    }
     for (final d in directNodes) {
       if (_engine.meshTopology[d]?.contains(targetId) == true) return d;
     }

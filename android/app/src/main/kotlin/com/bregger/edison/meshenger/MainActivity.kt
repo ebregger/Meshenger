@@ -177,6 +177,12 @@ class MainActivity : FlutterActivity() {
           val peerNodeId = call.argument<String>("peerNodeId") ?: ""
           result.success(transport.bindLinkPeer(linkId, peerNodeId))
         }
+        "v2_disconnect_peer" -> {
+          val linkId = call.argument<String>("linkId")
+          val peerNodeId = call.argument<String>("peerNodeId")
+          val reason = call.argument<String>("reason") ?: "topology_reconfig"
+          result.success(transport.disconnectPeer(linkId, peerNodeId, reason))
+        }
         "v2_send_frame" -> {
           val linkId = call.argument<String>("linkId")
           val peerNodeId = call.argument<String>("peerNodeId")

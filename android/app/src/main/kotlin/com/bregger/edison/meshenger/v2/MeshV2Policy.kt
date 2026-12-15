@@ -18,16 +18,14 @@ object MeshV2Policy {
   // Capability flags in byte 22 of the 23-byte v2 scan response payload.
   const val CAP_2M_PHY = 1 shl 0
   const val CAP_L2CAP_COC = 1 shl 1
-  const val CAP_CLASSIC_EDR = 1 shl 2
+  const val CAP_CONSTRAINED = 1 shl 2
   const val CAP_SLOTS_FULL = 1 shl 3
 
   // Bearer priority ranking: higher wins when upgrading or deduplicating links.
-  // Empirically on Android 9-17: Classic EDR RFCOMM (~200-280 KB/s bonded) >
-  // Pipelined 2M PHY 495B-DLE 32-pkt GATT (~85-130+ KB/s) >
-  // AOSP 10-credit L2CAP CoC (~48 KB/s due to hardcoded 10-credit LE CoC window).
+  // Pure unbonded BLE only (zero Classic pairing prompts):
+  // Pipelined 2M PHY 495B-DLE GATT (~85-92 KB/s) > AOSP 10-credit L2CAP CoC (~48 KB/s).
   const val BEARER_L2CAP = 1
   const val BEARER_GATT = 2
-  const val BEARER_RFCOMM = 3
 
   const val ADV_PAYLOAD_BYTES = 23
 
@@ -39,7 +37,7 @@ object MeshV2Policy {
   ) {
     val supports2mPhy: Boolean get() = (caps and CAP_2M_PHY) != 0
     val supportsL2cap: Boolean get() = (caps and CAP_L2CAP_COC) != 0 && l2capPsm in 0x0080..0x00FF
-    val supportsEdr: Boolean get() = (caps and CAP_CLASSIC_EDR) != 0
+    val isConstrainedHardware: Boolean get() = (caps and CAP_CONSTRAINED) != 0
     val slotsFull: Boolean get() = (caps and CAP_SLOTS_FULL) != 0
   }
 
@@ -117,14 +115,35 @@ object MeshV2Policy {
   }
 
   /**
-   * Deterministic link-initiator election for a peer pair so both sides never
-   * open crossed connections.
+   * Symmetric 32-bit FNV-1a hash of an unordered pair of keys, identical on both endpoints.
+   */
+  fun pairHash32(keyA: String, keyB: String): Int {
+    val first = if (keyA <= keyB) keyA else keyB
+    val second = if (keyA <= keyB) keyB else keyA
+    var h = 0x811c9dc5.toInt()
+    for (i in first.indices) {
+      h = h xor (first[i].code and 0xFF)
+      h = h * 0x01000193
+    }
+    h = h xor ':'.code
+    h = h * 0x01000193
+    for (i in second.indices) {
+      h = h xor (second[i].code and 0xFF)
+      h = h * 0x01000193
+    }
+    return h
+  }
+
+  /**
+   * Deterministic, balanced link-initiator election for a peer pair so both sides never
+   * open crossed connections and outbound/inbound load distributes evenly (~50/50) across
+   * any number of peers instead of piling onto the lowest/highest nodeKey.
    *
    * Rules:
-   * - If exactly one side supports L2CAP CoC (API >= 29) and the other does not (API <= 28),
-   *   the newer side (API >= 29) initiates a persistent GATT link to the API <= 28 server.
-   * - Otherwise (both support L2CAP CoC, or neither does), the lexicographically smaller
-   *   nodeKeyHex initiates (using L2CAP CoC when both support it, else GATT).
+   * - If exactly one side has modern API >= 29 BLE stack (`supportsL2cap`) and the other is
+   *   legacy API <= 28, the newer side initiates to the legacy side.
+   * - Otherwise, both endpoints compute the symmetric FNV-1a parity of `(minKey, maxKey)`:
+   *   even parity -> smaller key initiates; odd parity -> larger key initiates.
    */
   fun shouldInitiate(
     localNodeKeyHex: String,
@@ -136,7 +155,12 @@ object MeshV2Policy {
     if (localSupportsL2cap != remoteSupportsL2cap) {
       return localSupportsL2cap
     }
-    return localNodeKeyHex < remoteNodeKeyHex
+    val parity = pairHash32(localNodeKeyHex, remoteNodeKeyHex) and 1
+    return if (parity == 0) {
+      localNodeKeyHex < remoteNodeKeyHex
+    } else {
+      localNodeKeyHex > remoteNodeKeyHex
+    }
   }
 
   /**
@@ -170,13 +194,15 @@ object MeshV2Policy {
       // Newer connection of the same direction replaces stale one (peer may have restarted).
       return true
     }
-    // Opposite directions of equal rank: deterministic tie-breaker.
-    val localShouldOwnOutbound = localNodeId < remoteNodeId
+    // Opposite directions of equal rank: deterministic balanced tie-breaker matching shouldInitiate.
+    val localKey = nodeKeyHex(localNodeId)
+    val remoteKey = nodeKeyHex(remoteNodeId)
+    val parity = pairHash32(localKey, remoteKey) and 1
+    val localShouldOwnOutbound = if (parity == 0) localKey < remoteKey else localKey > remoteKey
     return candidateIsOutbound == localShouldOwnOutbound
   }
 
   fun bearerName(rank: Int): String = when (rank) {
-    BEARER_RFCOMM -> "bt_rfcomm"
     BEARER_L2CAP -> "ble_l2cap"
     BEARER_GATT -> "ble_gatt"
     else -> "unknown"

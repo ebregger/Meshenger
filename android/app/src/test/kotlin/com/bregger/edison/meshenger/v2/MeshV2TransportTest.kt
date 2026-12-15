@@ -4,6 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -12,7 +13,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class MeshV2TransportTest {
 
@@ -20,7 +23,7 @@ class MeshV2TransportTest {
   fun scanResponsePayloadRoundTripsWithinLegacy31ByteLimit() {
     val nodeId = "5ed3e27e-32f6-4647-b01e-062a91b8cdd2"
     val hash = ByteBuffer.allocate(8).putLong(0x1122334455667788L).array()
-    val caps = MeshV2Policy.CAP_2M_PHY or MeshV2Policy.CAP_L2CAP_COC or MeshV2Policy.CAP_CLASSIC_EDR
+    val caps = MeshV2Policy.CAP_2M_PHY or MeshV2Policy.CAP_L2CAP_COC or MeshV2Policy.CAP_CONSTRAINED
 
     val payload = MeshV2Policy.buildScanResponsePayload(
       nodeId = nodeId,
@@ -39,7 +42,7 @@ class MeshV2TransportTest {
     assertEquals(0x0081, parsed.l2capPsm)
     assertTrue(parsed.supports2mPhy)
     assertTrue(parsed.supportsL2cap)
-    assertTrue(parsed.supportsEdr)
+    assertTrue(parsed.isConstrainedHardware)
     assertFalse(parsed.slotsFull)
   }
 
@@ -60,7 +63,7 @@ class MeshV2TransportTest {
 
   @Test
   fun linkDeduplicationPromotesHigherBearerAndBreaksEqualTiesDeterministically() {
-    // Higher bearer (Pipelined GATT over L2CAP, or Classic EDR RFCOMM over GATT) always replaces.
+    // Higher bearer (Pipelined GATT over L2CAP) always replaces.
     assertTrue(
       MeshV2Policy.shouldReplaceExistingLink(
         localNodeId = "b-node",
@@ -76,15 +79,15 @@ class MeshV2TransportTest {
       MeshV2Policy.shouldReplaceExistingLink(
         localNodeId = "a-node",
         remoteNodeId = "b-node",
-        existingBearerRank = MeshV2Policy.BEARER_RFCOMM,
+        existingBearerRank = MeshV2Policy.BEARER_GATT,
         existingIsOutbound = true,
-        candidateBearerRank = MeshV2Policy.BEARER_GATT,
+        candidateBearerRank = MeshV2Policy.BEARER_L2CAP,
         candidateIsOutbound = false,
         existingHealthy = true,
       ),
     )
 
-    // Equal rank crossed connects: both sides agree on keeping the smaller nodeId's outbound link.
+    // Equal rank crossed connects: both sides agree on exactly one outbound owner (balanced FNV-1a parity).
     val aReplacesWithOutbound = MeshV2Policy.shouldReplaceExistingLink(
       localNodeId = "a-node",
       remoteNodeId = "b-node",
@@ -103,8 +106,7 @@ class MeshV2TransportTest {
       candidateIsOutbound = true,
       existingHealthy = true,
     )
-    assertTrue(aReplacesWithOutbound)
-    assertFalse(bReplacesWithOutbound)
+    assertTrue(aReplacesWithOutbound xor bReplacesWithOutbound)
   }
 
   @Test
@@ -232,6 +234,99 @@ class MeshV2TransportTest {
       chA.close()
       chB.close()
       deliveryExec.shutdownNow()
+    }
+  }
+
+  @Test
+  fun reliableChannelKeepaliveKeepsLiveLinkUpAndEvictsSilentDeadPeer() {
+    val deliveryExec = Executors.newSingleThreadExecutor()
+    val peerDropped = AtomicBoolean(false)
+    val failedReasonA = AtomicReference<String?>(null)
+    val failedLatch = CountDownLatch(1)
+
+    lateinit var chA: GattReliableChannel
+    lateinit var chB: GattReliableChannel
+
+    chA = GattReliableChannel(
+      linkLabel = "ka-A",
+      initialMaxPacketBytes = 128,
+      sendRawPacket = { pkt ->
+        if (!peerDropped.get()) {
+          val copy = pkt.copyOf()
+          deliveryExec.execute { chB.onPacketReceived(copy) }
+        }
+        true
+      },
+      onFrameReceived = {},
+      onChannelFailed = { reason ->
+        failedReasonA.set(reason)
+        failedLatch.countDown()
+      },
+      keepaliveIntervalMs = 60L,
+      deadLinkTimeoutMs = 200L,
+    )
+    chB = GattReliableChannel(
+      linkLabel = "ka-B",
+      initialMaxPacketBytes = 128,
+      sendRawPacket = { pkt ->
+        if (!peerDropped.get()) {
+          val copy = pkt.copyOf()
+          deliveryExec.execute { chA.onPacketReceived(copy) }
+        }
+        true
+      },
+      onFrameReceived = {},
+      onChannelFailed = {},
+      keepaliveIntervalMs = 60L,
+      deadLinkTimeoutMs = 200L,
+    )
+
+    chA.start()
+    chB.start()
+    try {
+      // Idle longer than deadLinkTimeoutMs: PING/PONG keepalives keep both sides alive.
+      Thread.sleep(320L)
+      assertFalse("Live idle channel must stay open via keepalive", chA.isClosed())
+      assertNull(failedReasonA.get())
+
+      // Now simulate silent remote process death (writes appear to succeed but no RX arrives).
+      peerDropped.set(true)
+      assertTrue(
+        "Silent dead peer must trigger keepalive_timeout promptly",
+        failedLatch.await(1, TimeUnit.SECONDS),
+      )
+      assertEquals("keepalive_timeout", failedReasonA.get())
+    } finally {
+      chA.close()
+      chB.close()
+      deliveryExec.shutdownNow()
+    }
+  }
+
+  @Test
+  fun reliableChannelFailsCleanlyOnContinuousRawTxFailure() {
+    val failedReason = AtomicReference<String?>(null)
+    val failedLatch = CountDownLatch(1)
+    val ch = GattReliableChannel(
+      linkLabel = "rawfail",
+      initialMaxPacketBytes = 128,
+      sendRawPacket = { false },
+      onFrameReceived = {},
+      onChannelFailed = { reason ->
+        failedReason.set(reason)
+        failedLatch.countDown()
+      },
+      keepaliveIntervalMs = 1_000L,
+      deadLinkTimeoutMs = 5_000L,
+      maxConsecutiveRawTxFailures = 8,
+    )
+    ch.enqueueFrame(ByteArray(32) { 0x42 }, highPriority = true)
+    ch.start()
+    try {
+      assertTrue(failedLatch.await(2, TimeUnit.SECONDS))
+      assertEquals("raw_tx_failed", failedReason.get())
+    } finally {
+      ch.close()
     }
   }
 }

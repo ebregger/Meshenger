@@ -164,6 +164,11 @@ class ApiService {
                 .read(bleNetworkProvider.notifier)
                 .getTransportStats();
             _respond(request, 200, stats);
+          } else if (path == '/topology' && request.method == 'GET') {
+            final topo = container
+                .read(bleNetworkProvider.notifier)
+                .getTopologySnapshot();
+            _respond(request, 200, topo);
           } else if (path == '/bench_link' && request.method == 'POST') {
             final bodyStr = await utf8.decoder.bind(request).join();
             var body = <String, dynamic>{};

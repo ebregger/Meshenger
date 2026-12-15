@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../constants/ble_constants.dart';
+import 'mesh_topology_solver.dart';
 import 'native_ble_radio.dart';
 
 /// Parsed v2 advertisement (`MSH2` scan response + optional `0xFFE1` primary tag).
@@ -22,12 +23,11 @@ class MeshV2Advert {
 
   static const int cap2mPhy = 1 << 0;
   static const int capL2capCoc = 1 << 1;
-  static const int capClassicEdr = 1 << 2;
+  static const int capConstrained = 1 << 2;
   static const int capSlotsFull = 1 << 3;
 
   static const int bearerL2cap = 1;
   static const int bearerGatt = 2;
-  static const int bearerRfcomm = 3;
 
   final String macAddress;
   final int rssi;
@@ -43,7 +43,11 @@ class MeshV2Advert {
   bool get supportsL2cap =>
       (caps & capL2capCoc) != 0 && l2capPsm >= 0x0080 && l2capPsm <= 0x00FF;
   bool get supports2mPhy => (caps & cap2mPhy) != 0;
+  bool get isConstrainedHardware => (caps & capConstrained) != 0;
   bool get slotsFull => (caps & capSlotsFull) != 0;
+  int get inferredMaxLinks => isConstrainedHardware || !supports2mPhy
+      ? 2
+      : (supportsL2cap ? 4 : 3);
 
   static MeshV2Advert? parse(MeshScanResult r) {
     final advertisesService = r.serviceUuids.any(
@@ -107,7 +111,11 @@ class MeshV2Advert {
     if (localSupportsL2cap != remoteSupportsL2cap) {
       return localSupportsL2cap;
     }
-    return localNodeKeyHex.compareTo(remoteNodeKeyHex) < 0;
+    final parity =
+        MeshTopologySolver.pairHash32(localNodeKeyHex, remoteNodeKeyHex) & 1;
+    return parity == 0
+        ? localNodeKeyHex.compareTo(remoteNodeKeyHex) < 0
+        : localNodeKeyHex.compareTo(remoteNodeKeyHex) > 0;
   }
 
   static String _toHex(List<int> bytes, int start, int length) {
@@ -206,7 +214,7 @@ class V2TransportCapabilities {
     required this.l2capPsm,
     required this.supports2mPhy,
     required this.supportsL2capCoc,
-    required this.supportsClassicEdr,
+    this.recommendedMaxLinks = 4,
     required this.sdkInt,
   });
 
@@ -215,7 +223,7 @@ class V2TransportCapabilities {
   final int l2capPsm;
   final bool supports2mPhy;
   final bool supportsL2capCoc;
-  final bool supportsClassicEdr;
+  final int recommendedMaxLinks;
   final int sdkInt;
 }
 
@@ -243,6 +251,12 @@ abstract class MeshV2TransportClient {
   Future<bool> bindLinkPeer({
     required String linkId,
     required String peerNodeId,
+  });
+
+  Future<bool> disconnectPeer({
+    String? linkId,
+    String? peerNodeId,
+    String reason = 'topology_reconfig',
   });
 
   Future<bool> sendFrame({
@@ -309,7 +323,8 @@ class NativeMeshV2Transport implements MeshV2TransportClient {
       l2capPsm: (map['l2capPsm'] as num?)?.toInt() ?? 0,
       supports2mPhy: map['supports2mPhy'] == true,
       supportsL2capCoc: map['supportsL2capCoc'] == true,
-      supportsClassicEdr: map['supportsClassicEdr'] == true,
+      recommendedMaxLinks:
+          (map['recommendedMaxLinks'] as num?)?.toInt() ?? 4,
       sdkInt: (map['sdkInt'] as num?)?.toInt() ?? 28,
     );
   }
@@ -368,6 +383,27 @@ class NativeMeshV2Transport implements MeshV2TransportClient {
       return await _methodChannel.invokeMethod<bool>(
             'v2_bind_peer',
             <String, Object?>{'linkId': linkId, 'peerNodeId': peerNodeId},
+          ) ??
+          false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> disconnectPeer({
+    String? linkId,
+    String? peerNodeId,
+    String reason = 'topology_reconfig',
+  }) async {
+    try {
+      return await _methodChannel.invokeMethod<bool>(
+            'v2_disconnect_peer',
+            <String, Object?>{
+              'linkId': linkId,
+              'peerNodeId': peerNodeId,
+              'reason': reason,
+            },
           ) ??
           false;
     } on PlatformException {

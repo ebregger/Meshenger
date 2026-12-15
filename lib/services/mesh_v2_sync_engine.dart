@@ -11,6 +11,7 @@ import 'api_service.dart';
 import 'benchmark_trace.dart';
 import 'database_service.dart';
 import 'mesh_catchup.dart';
+import 'mesh_topology_solver.dart';
 import 'mesh_v2_codec.dart';
 import 'mesh_v2_transport.dart';
 import 'native_ble_radio.dart';
@@ -44,6 +45,7 @@ class _ScannedPeer {
     required this.nodeKeyHex,
     required this.macAddress,
     required this.rssi,
+    required this.signalTier,
     required this.seenAt,
     required this.firstSeenAt,
     required this.dbHash64,
@@ -54,6 +56,7 @@ class _ScannedPeer {
   final String nodeKeyHex;
   String macAddress;
   int rssi;
+  int signalTier;
   DateTime seenAt;
   DateTime firstSeenAt;
   int dbHash64;
@@ -96,8 +99,8 @@ class _PeerSyncState {
   }
 }
 
-/// High-throughput, low-latency v2 mesh synchronization engine built over
-/// persistent full-duplex Bluetooth links (Classic EDR / BLE L2CAP CoC / 2M PHY GATT).
+/// High-throughput, low-latency v2 pure-BLE mesh synchronization engine with
+/// leaderless deterministic link-state topology reconfiguration.
 class MeshV2SyncEngine {
   MeshV2SyncEngine({
     required this.transport,
@@ -108,6 +111,8 @@ class MeshV2SyncEngine {
     this.onMeshStopRequested,
     this.onScannerError,
     this.onScannerStalled,
+    this.reconfigDropGrace = defaultReconfigDropGrace,
+    this.maxLinksOverride,
   });
 
   final MeshV2TransportClient transport;
@@ -119,6 +124,8 @@ class MeshV2SyncEngine {
   final void Function()? onMeshStopRequested;
   final void Function(String error)? onScannerError;
   final void Function()? onScannerStalled;
+  final Duration reconfigDropGrace;
+  final int? maxLinksOverride;
 
   static const int bulkPageRows = 256;
   static const int maxCompressedBulkBytes = 48 * 1024;
@@ -129,6 +136,10 @@ class MeshV2SyncEngine {
   static const Duration scanSettleDelay = Duration(seconds: 8);
   static const Duration scanSwitchCooldown = Duration(seconds: 4);
   static const Duration liveAckHashThrottle = Duration(milliseconds: 400);
+  static const Duration defaultReconfigDropGrace = Duration(milliseconds: 2500);
+  static const Duration visibleCandidateTtl = Duration(seconds: 12);
+  static const Duration lsaExpiry = Duration(seconds: 45);
+  static const Duration lsaScanFloodDebounce = Duration(milliseconds: 150);
 
   String? _localNodeId;
   V2TransportCapabilities? _localCaps;
@@ -138,6 +149,8 @@ class MeshV2SyncEngine {
   StreamSubscription<V2TransportEvent>? _transportSub;
   StreamSubscription<List<MeshScanResult>>? _scanSub;
   Timer? _antiEntropyTimer;
+  Timer? _topologyTimer;
+  Timer? _lsaFloodDebounceTimer;
   Timer? _scanWatchdogTimer;
   Timer? _scanModeTimer;
   Timer? _advertHashTimer;
@@ -152,9 +165,18 @@ class MeshV2SyncEngine {
   final Map<String, String> _linkIdByPeer = <String, String>{};
   final Map<String, _ScannedPeer> _scannedByKey = <String, _ScannedPeer>{};
   final Map<String, String> _nodeKeyByPeerId = <String, String>{};
+  final Map<String, String> _peerIdByNodeKey = <String, String>{};
   final Map<String, _PeerSyncState> _peerSync = <String, _PeerSyncState>{};
   final LinkedHashSet<String> _recentSeenMsgIds = LinkedHashSet<String>();
   static const int _maxRecentSeenMsgIds = 4096;
+
+  // Leaderless link-state database & deterministic overlay plan.
+  final Map<String, MeshLsaRecord> _lsasByKey = <String, MeshLsaRecord>{};
+  final Map<String, DateTime> _lsaSeenAtByKey = <String, DateTime>{};
+  final Map<String, DateTime> _edgesPendingDrop = <String, DateTime>{};
+  int _localLsaSeq = 0;
+  String _lastLocalLsaSignature = '';
+  MeshTopologyPlan? _topologyPlan;
 
   // Presence & topology state exposed to UI and `/peers` API.
   final Map<String, DateTime> directSeenAt = <String, DateTime>{};
@@ -173,6 +195,140 @@ class MeshV2SyncEngine {
   V2TransportCapabilities? get localCaps => _localCaps;
   int get activeLinkCount => _linksById.length;
   bool get hasConnectedPeers => _linkIdByPeer.isNotEmpty;
+  int get localMaxLinks =>
+      (maxLinksOverride ??
+              _localCaps?.recommendedMaxLinks ??
+              MeshTopologySolver.defaultMaxLinks)
+          .clamp(1, MeshTopologySolver.emergencyHardCap);
+  MeshTopologyPlan? get currentTopologyPlan => _topologyPlan;
+  Map<String, MeshLsaRecord> get linkStateTable =>
+      Map<String, MeshLsaRecord>.unmodifiable(_lsasByKey);
+
+  /// Entry point for deterministic multi-node simulation tests to feed BLE advertisements.
+  void injectScanResultsForTesting(List<MeshScanResult> results) =>
+      _handleScanResults(results);
+
+  /// Forces an immediate topology reconciliation pass (useful in deterministic tests).
+  Future<void> reconcileTopologyNow() async {
+    _refreshLocalLsa(floodImmediately: false);
+    _recomputeTopologyPlan();
+    _dialDesiredPeers();
+    await _reconcileTopologyDrops();
+  }
+
+  /// Structured live map of `connected`, `connectable`, and `indirect` devices plus
+  /// the deterministic overlay edges (`activeEdges` vs `targetEdges`).
+  Map<String, dynamic> getTopologySnapshot() {
+    final now = DateTime.now();
+    final plan = _ensureTopologyPlan();
+    final localKey = _localCaps?.nodeKeyHex ?? '';
+
+    final connected = <Map<String, dynamic>>[];
+    final connectedKeys = <String>{};
+    for (final entry in _linkIdByPeer.entries) {
+      final peerId = entry.key;
+      final link = _linksById[entry.value];
+      if (link == null) continue;
+      final peerKey = link.peerNodeKeyHex ?? _nodeKeyByPeerId[peerId] ?? '';
+      if (peerKey.isNotEmpty) connectedKeys.add(peerKey);
+      final scanned = peerKey.isNotEmpty ? _scannedByKey[peerKey] : null;
+      connected.add(<String, dynamic>{
+        'nodeId': peerId,
+        'nodeKeyHex': peerKey,
+        'macAddress': link.macAddress,
+        'bearer': link.bearer,
+        'role': link.isOutbound ? 'outbound' : 'inbound',
+        'txPhy': link.txPhy,
+        'rxPhy': link.rxPhy,
+        'mtu': link.mtu,
+        'rssiDbm': scanned?.rssi ?? peerRssiDbm[peerId],
+        'signalTier': scanned?.signalTier,
+        'inTargetOverlay': plan?.desiredNeighbors.contains(peerKey) ?? true,
+        'pendingDrop': _edgesPendingDrop.containsKey(peerKey),
+      });
+    }
+    connected.sort(
+      (a, b) => (a['nodeKeyHex'] as String).compareTo(b['nodeKeyHex'] as String),
+    );
+
+    final connectable = <Map<String, dynamic>>[];
+    for (final sp in _scannedByKey.values) {
+      if (now.difference(sp.seenAt) > visibleCandidateTtl) continue;
+      final adv = MeshV2Advert(
+        macAddress: sp.macAddress,
+        rssi: sp.rssi,
+        seenAt: sp.seenAt,
+        advertisesService: true,
+        primaryTagHex: sp.nodeKeyHex.substring(0, 8),
+        nodeKeyHex: sp.nodeKeyHex,
+        dbHash64: sp.dbHash64,
+        l2capPsm: sp.l2capPsm,
+        caps: sp.caps,
+      );
+      connectable.add(<String, dynamic>{
+        'nodeKeyHex': sp.nodeKeyHex,
+        'nodeId': sp.resolvedNodeId ?? _peerIdByNodeKey[sp.nodeKeyHex],
+        'macAddress': sp.macAddress,
+        'rssiDbm': sp.rssi,
+        'signalTier': sp.signalTier,
+        'connected': connectedKeys.contains(sp.nodeKeyHex),
+        'inTargetOverlay': plan?.desiredNeighbors.contains(sp.nodeKeyHex) ?? false,
+        'supports2mPhy': adv.supports2mPhy,
+        'inferredMaxLinks': adv.inferredMaxLinks,
+        'slotsFull': adv.slotsFull,
+      });
+    }
+    connectable.sort(
+      (a, b) => (a['nodeKeyHex'] as String).compareTo(b['nodeKeyHex'] as String),
+    );
+
+    final indirect = <Map<String, dynamic>>[];
+    if (plan != null) {
+      for (final route in plan.indirectRoutes.values) {
+        indirect.add(<String, dynamic>{
+          'nodeKeyHex': route.nodeKeyHex,
+          'nodeId': route.nodeId ?? _peerIdByNodeKey[route.nodeKeyHex],
+          'hops': route.hops,
+          'nextHopKeyHex': route.nextHopKeyHex,
+          'nextHopNodeId':
+              route.nextHopNodeId ?? _peerIdByNodeKey[route.nextHopKeyHex],
+        });
+      }
+      indirect.sort(
+        (a, b) =>
+            (a['nodeKeyHex'] as String).compareTo(b['nodeKeyHex'] as String),
+      );
+    }
+
+    List<String> formatEdges(Set<MeshEdge> edges) {
+      final list = edges.toList(growable: false)..sort();
+      return [for (final e in list) e.toString()];
+    }
+
+    return <String, dynamic>{
+      'localNodeId': _localNodeId,
+      'localNodeKeyHex': localKey,
+      'maxLinks': localMaxLinks,
+      'lsaSeq': _localLsaSeq,
+      'lsaCount': _lsasByKey.length,
+      'connectedCount': connected.length,
+      'connectableCount': connectable.length,
+      'indirectCount': indirect.length,
+      'connected': connected,
+      'connectable': connectable,
+      'indirect': indirect,
+      'activeEdges': plan == null ? const <String>[] : formatEdges(plan.activeEdges),
+      'targetEdges': plan == null ? const <String>[] : formatEdges(plan.targetEdges),
+      'edgesToAdd': plan == null
+          ? const <String>[]
+          : (plan.edgesToAdd.toList(growable: false)..sort()),
+      'edgesToDrop': plan == null
+          ? const <String>[]
+          : (plan.edgesToDrop.toList(growable: false)..sort()),
+      'isTargetConnected': plan?.isTargetConnected ?? true,
+      'targetDiameter': plan?.targetDiameter ?? 0,
+    };
+  }
 
   bool isPeerTalking(String peerId, {DateTime? now}) {
     final last = lastActivityAtByPeer[peerId];
@@ -210,11 +366,17 @@ class MeshV2SyncEngine {
       dbHashBytes: hashBytes,
     );
     _localCaps = caps;
+    if (caps.nodeKeyHex.isNotEmpty) {
+      _nodeKeyByPeerId[myNodeId] = caps.nodeKeyHex;
+      _peerIdByNodeKey[caps.nodeKeyHex] = myNodeId;
+    }
     debugPrint(
       '⚡ [V2] Transport started key=${caps.nodeKeyHex} psm=${caps.l2capPsm} '
       '2M=${caps.supports2mPhy} L2CAP=${caps.supportsL2capCoc} '
-      'EDR=${caps.supportsClassicEdr} sdk=${caps.sdkInt}',
+      'maxLinks=$localMaxLinks sdk=${caps.sdkInt}',
     );
+    _refreshLocalLsa(floodImmediately: false);
+    _recomputeTopologyPlan();
 
     db.onDeepDigestReady = () => _onDeepDigestReady();
     db.scheduleDeepDigest();
@@ -223,6 +385,11 @@ class MeshV2SyncEngine {
     _antiEntropyTimer = Timer.periodic(
       antiEntropyInterval,
       (_) => unawaited(_runAntiEntropyTick()),
+    );
+    _topologyTimer?.cancel();
+    _topologyTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => unawaited(_runTopologyTick()),
     );
 
     return caps;
@@ -335,8 +502,15 @@ class MeshV2SyncEngine {
     _linkIdByPeer.clear();
     _peerSync.clear();
     _scannedByKey.clear();
+    _lsasByKey.clear();
+    _lsaSeenAtByKey.clear();
+    _edgesPendingDrop.clear();
+    _lastLocalLsaSignature = '';
+    _topologyPlan = null;
     _scanModeTimer?.cancel();
     _scanModeTimer = null;
+    _lsaFloodDebounceTimer?.cancel();
+    _lsaFloodDebounceTimer = null;
     if (myId != null && _running) {
       final db = await getDatabase();
       final hashBytes = await db.getDatabaseHashBytes();
@@ -345,6 +519,12 @@ class MeshV2SyncEngine {
         nodeId: myId,
         dbHashBytes: hashBytes,
       );
+      if (_localCaps!.nodeKeyHex.isNotEmpty) {
+        _nodeKeyByPeerId[myId] = _localCaps!.nodeKeyHex;
+        _peerIdByNodeKey[_localCaps!.nodeKeyHex] = myId;
+      }
+      _refreshLocalLsa(floodImmediately: false);
+      _recomputeTopologyPlan();
       _requestLowLatencyScanIfNeeded();
     }
     onPresenceChanged?.call();
@@ -354,6 +534,10 @@ class MeshV2SyncEngine {
     _running = false;
     _antiEntropyTimer?.cancel();
     _antiEntropyTimer = null;
+    _topologyTimer?.cancel();
+    _topologyTimer = null;
+    _lsaFloodDebounceTimer?.cancel();
+    _lsaFloodDebounceTimer = null;
     _advertHashTimer?.cancel();
     _advertHashTimer = null;
     await stopScanning();
@@ -368,8 +552,15 @@ class MeshV2SyncEngine {
     _linkIdByPeer.clear();
     _scannedByKey.clear();
     _nodeKeyByPeerId.clear();
+    _peerIdByNodeKey.clear();
     _peerSync.clear();
     _recentSeenMsgIds.clear();
+    _lsasByKey.clear();
+    _lsaSeenAtByKey.clear();
+    _edgesPendingDrop.clear();
+    _localLsaSeq = 0;
+    _lastLocalLsaSignature = '';
+    _topologyPlan = null;
     directSeenAt.clear();
     networkLastSeen.clear();
     meshTopology.clear();
@@ -496,11 +687,17 @@ class MeshV2SyncEngine {
       if (remoteKey == localKey) continue;
 
       final existing = _scannedByKey[remoteKey];
+      final tier = MeshTopologySolver.quantizeRssiWithHysteresis(
+        adv.rssi,
+        existing?.signalTier,
+      );
+      var scanVisChanged = false;
       final peer = existing ??
           _ScannedPeer(
             nodeKeyHex: remoteKey,
             macAddress: adv.macAddress,
             rssi: adv.rssi,
+            signalTier: tier,
             seenAt: adv.seenAt,
             firstSeenAt: now,
             dbHash64: adv.dbHash64!,
@@ -513,6 +710,10 @@ class MeshV2SyncEngine {
           existing.connectFailures = 0;
           existing.nextConnectAttemptAt = DateTime.fromMillisecondsSinceEpoch(0);
         }
+        if (existing.signalTier != tier) {
+          existing.signalTier = tier;
+          scanVisChanged = true;
+        }
         existing.macAddress = adv.macAddress;
         existing.rssi = adv.rssi;
         existing.seenAt = adv.seenAt;
@@ -521,10 +722,12 @@ class MeshV2SyncEngine {
         existing.caps = adv.caps;
       } else {
         _scannedByKey[remoteKey] = peer;
+        scanVisChanged = true;
       }
 
-      final resolvedPeerId = peer.resolvedNodeId;
+      final resolvedPeerId = peer.resolvedNodeId ?? _peerIdByNodeKey[remoteKey];
       if (resolvedPeerId != null) {
+        peer.resolvedNodeId = resolvedPeerId;
         directSeenAt[resolvedPeerId] = now;
         networkLastSeen[resolvedPeerId] = now;
         peerMacById[resolvedPeerId] = adv.macAddress;
@@ -533,6 +736,9 @@ class MeshV2SyncEngine {
         _recordObservedHash(resolvedPeerId, adv.dbHash64!);
       }
 
+      if (scanVisChanged) {
+        _scheduleLocalLsaUpdate();
+      }
       _maybeConnectScannedPeer(peer, adv, now);
     }
   }
@@ -546,15 +752,61 @@ class MeshV2SyncEngine {
     if (localCaps == null) return;
     if (adv.slotsFull) return;
 
-    // Empirically on Android 9-17, our Pipelined 2M PHY 495B-DLE 32-pkt GATT channel
-    // beats AOSP's 10-credit L2CAP CoC (~85+ KB/s vs ~48 KB/s) and avoids an extra
-    // companion GATT ACL; Classic EDR RFCOMM (rank 3) still auto-upgrades bonded phones.
+    // Empirically on Android 9-17, our Pipelined 2M PHY 495B-DLE GATT channel
+    // beats AOSP's 10-credit L2CAP CoC (~85-92 KB/s vs ~48 KB/s) with zero pairing prompts.
     const preferredBearer = MeshV2Advert.bearerGatt;
 
     // Check if we already have an active link of equal or better rank to this peer.
     final activeLink = _findActiveLinkForKey(peer.nodeKeyHex, peer.resolvedNodeId);
     if (activeLink != null && activeLink.bearerRank >= preferredBearer) {
       return;
+    }
+
+    // Consult the deterministic topology plan before dialing so >5-node rooms form a
+    // clean bounded-degree low-diameter overlay instead of saturating hardware ACL limits.
+    final plan = _ensureTopologyPlan();
+    final isDesired =
+        plan == null || plan.desiredNeighbors.contains(peer.nodeKeyHex);
+    final isIsolatedBootstrap = _linksById.isEmpty;
+    final peerHasNoActiveLinks =
+        plan != null && !plan.activeEdges.any((e) => e.contains(peer.nodeKeyHex));
+
+    // Allow +1 soft headroom during make-before-break transitions (drop runs after connect).
+    final softCap = (localMaxLinks + 1).clamp(2, MeshTopologySolver.emergencyHardCap);
+    final hardCap = MeshTopologySolver.emergencyHardCap;
+
+    if (!isDesired && !isIsolatedBootstrap && !peerHasNoActiveLinks) {
+      return;
+    }
+
+    if (isIsolatedBootstrap) {
+      // When completely unconnected, dial only the strongest-RSSI non-full scanned peer
+      // so a newcomer joins via 1 fast link, receives the full LSA map in HELLO, and then
+      // smoothly converges into its exact deterministic target edges.
+      String? bestKey;
+      var bestRssi = -999;
+      for (final sp in _scannedByKey.values) {
+        if (now.difference(sp.seenAt) > visibleCandidateTtl) continue;
+        if ((sp.caps & MeshV2Advert.capSlotsFull) != 0) continue;
+        if (bestKey == null ||
+            sp.rssi > bestRssi ||
+            (sp.rssi == bestRssi && sp.nodeKeyHex.compareTo(bestKey) < 0)) {
+          bestKey = sp.nodeKeyHex;
+          bestRssi = sp.rssi;
+        }
+      }
+      if (bestKey != null && bestKey != peer.nodeKeyHex && !isDesired) {
+        return;
+      }
+    }
+
+    // Enforce bounded link budget (allow hardCap only for an emergency bridge in T).
+    final atSoftCap = _linksById.length >= softCap;
+    if (atSoftCap) {
+      final isEmergencyBridge = isDesired && peerHasNoActiveLinks;
+      if (!isEmergencyBridge || _linksById.length >= hardCap) {
+        return;
+      }
     }
 
     final elected = MeshV2Advert.shouldInitiate(
@@ -569,7 +821,10 @@ class MeshV2SyncEngine {
     final allowFallback =
         !elected &&
         activeLink == null &&
-        now.difference(peer.firstSeenAt) >= grace;
+        (now.difference(peer.firstSeenAt) >= grace ||
+            (isIsolatedBootstrap &&
+                now.difference(peer.firstSeenAt) >=
+                    const Duration(milliseconds: 500)));
     if (!elected && !allowFallback) return;
     if (now.isBefore(peer.nextConnectAttemptAt)) return;
 
@@ -647,6 +902,7 @@ class MeshV2SyncEngine {
           }
           final keyHex = _nodeKeyByPeerId[peerId];
           if (keyHex != null) {
+            _edgesPendingDrop.remove(keyHex);
             final sp = _scannedByKey[keyHex];
             if (sp != null) {
               sp.firstSeenAt = DateTime.now();
@@ -656,6 +912,10 @@ class MeshV2SyncEngine {
               );
             }
           }
+          // Immediately publish updated LSA removing the departed link and heal overlay.
+          _refreshLocalLsa(floodImmediately: true);
+          _recomputeTopologyPlan();
+          _dialDesiredPeers();
         }
         // Immediately wake scanner to LOW_LATENCY on ANY link drop so a restarted peer
         // is re-discovered within milliseconds instead of waiting on BALANCED scan windows.
@@ -690,6 +950,7 @@ class MeshV2SyncEngine {
       versionVector: vector,
       windowBuckets: windowBuckets,
       deepBuckets: null,
+      lsas: _activeLsaSnapshot(),
     );
     await transport.sendFrame(
       linkId: linkId,
@@ -753,6 +1014,7 @@ class MeshV2SyncEngine {
     // Bind scan entry to full nodeId via exact SHA-256 nodeKeyHex (survives Android RPA rotation!).
     final peerKeyHex = await _computeNodeKeyHex(peerId);
     _nodeKeyByPeerId[peerId] = peerKeyHex;
+    _peerIdByNodeKey[peerKeyHex] = peerId;
     link?.peerNodeKeyHex = peerKeyHex;
     final matchedScan = _scannedByKey[peerKeyHex];
     if (matchedScan != null) {
@@ -773,6 +1035,15 @@ class MeshV2SyncEngine {
     }
 
     _updateTopologyFromPeer(peerId, hello.neighbors, now);
+    final updatedRemoteLsas = _ingestRemoteLsas(hello.lsas, now);
+    _refreshLocalLsa(floodImmediately: true);
+    if (updatedRemoteLsas.isNotEmpty) {
+      unawaited(
+        _floodLsasToPeers(updatedRemoteLsas, excludePeerIds: <String>{peerId}),
+      );
+    }
+    _recomputeTopologyPlan();
+    _dialDesiredPeers();
     onPeerDiscovered?.call(peerId);
     onPresenceChanged?.call();
 
@@ -889,15 +1160,25 @@ class MeshV2SyncEngine {
         for (final row in mergeResult.newMessages)
           if (row['msg_id'] != null) row['msg_id'].toString(),
       ];
-      final senderDirectNeighbors =
-          peerId.isNotEmpty ? (meshTopology[peerId] ?? const <String>{}) : const <String>{};
+      final senderKey = peerId.isNotEmpty
+          ? (link?.peerNodeKeyHex ?? _nodeKeyByPeerId[peerId])
+          : null;
+      final activeEdges = _topologyPlan?.activeEdges;
       final exclude = <String>{if (peerId.isNotEmpty) peerId};
       for (final otherPeer in _linkIdByPeer.keys) {
         if (exclude.contains(otherPeer)) continue;
-        // If sender is directly linked to otherPeer, sender already broadcast to them directly.
-        if (senderDirectNeighbors.contains(otherPeer)) {
-          exclude.add(otherPeer);
-          continue;
+        // Only skip relaying to `otherPeer` when the sender and `otherPeer` share a
+        // confirmed bilaterally active link in `activeEdges` (never based on BLE scan visibility!).
+        if (senderKey != null && senderKey.isNotEmpty && activeEdges != null) {
+          final otherLink = _linksById[_linkIdByPeer[otherPeer]];
+          final otherKey = otherLink?.peerNodeKeyHex ?? _nodeKeyByPeerId[otherPeer];
+          if (otherKey != null &&
+              otherKey.isNotEmpty &&
+              otherKey != senderKey &&
+              activeEdges.contains(MeshEdge(senderKey, otherKey))) {
+            exclude.add(otherPeer);
+            continue;
+          }
         }
         if (relayMsgIds.isNotEmpty) {
           final otherState = _peerSync[otherPeer];
@@ -1115,6 +1396,16 @@ class MeshV2SyncEngine {
     directSeenAt[peerId] = now;
     networkLastSeen[peerId] = now;
     _updateTopologyFromPeer(peerId, gossip.neighbors, now);
+
+    // Ingest flooded Link-State Advertisements, forward novel LSAs incrementally, and re-solve overlay.
+    final updatedRemoteLsas = _ingestRemoteLsas(gossip.lsas, now);
+    if (updatedRemoteLsas.isNotEmpty) {
+      unawaited(
+        _floodLsasToPeers(updatedRemoteLsas, excludePeerIds: <String>{peerId}),
+      );
+      _recomputeTopologyPlan();
+      _dialDesiredPeers();
+    }
 
     final db = await getDatabase();
     final localHash = await db.getDatabaseHash();
@@ -1380,7 +1671,10 @@ class MeshV2SyncEngine {
     final localHash = await db.getDatabaseHash();
     final localDeepHash = db.freshDeepDigest?.hash ?? 0;
 
-    // 1. Send compact gossip to all connected peers & trigger catch-up on any hash drift.
+    // 1. Refresh local LSA, prune stale LSAs, and send compact gossip + LSA table to peers.
+    _pruneExpiredLsas(DateTime.now());
+    _refreshLocalLsa(floodImmediately: false);
+    _recomputeTopologyPlan();
     final gossipFrame = MeshV2Codec.encodeGossip(
       dbHash64: localHash,
       deepHash64: localDeepHash,
@@ -1388,6 +1682,7 @@ class MeshV2SyncEngine {
       peerHashes: Map<String, ({int hash, int observedAtMs})>.from(
         peerObservedHash,
       ),
+      lsas: _activeLsaSnapshot(),
     );
     for (final peerId in List<String>.of(_linkIdByPeer.keys)) {
       await transport.sendFrame(
@@ -1407,10 +1702,268 @@ class MeshV2SyncEngine {
       }
     }
 
-    // 2. Retry connecting to any recently scanned peer without an active link.
+    // 2. Retry connecting to desired overlay peers and evaluate make-before-break drops.
+    _dialDesiredPeers();
+    await _reconcileTopologyDrops();
+  }
+
+  Future<void> _runTopologyTick() async {
+    if (!_running) return;
+    final now = DateTime.now();
+    final pruned = _pruneExpiredLsas(now);
+    final localChanged = _refreshLocalLsa(floodImmediately: false);
+    if (pruned || localChanged) {
+      _recomputeTopologyPlan();
+      if (localChanged) {
+        final localKey = _localCaps?.nodeKeyHex;
+        final localLsa = localKey == null ? null : _lsasByKey[localKey];
+        if (localLsa != null && _linkIdByPeer.isNotEmpty) {
+          unawaited(_floodLsasToPeers(<MeshLsaRecord>[localLsa]));
+        }
+      }
+    }
+    _dialDesiredPeers();
+    await _reconcileTopologyDrops();
+  }
+
+  void _scheduleLocalLsaUpdate() {
+    _lsaFloodDebounceTimer?.cancel();
+    _lsaFloodDebounceTimer = Timer(lsaScanFloodDebounce, () {
+      _lsaFloodDebounceTimer = null;
+      if (!_running) return;
+      final changed = _refreshLocalLsa(floodImmediately: true);
+      if (changed) {
+        _recomputeTopologyPlan();
+        _dialDesiredPeers();
+      }
+    });
+  }
+
+  MeshLsaRecord? _buildLocalLsa(DateTime now) {
+    final caps = _localCaps;
+    final myId = _localNodeId;
+    if (caps == null || myId == null || caps.nodeKeyHex.isEmpty) return null;
+
+    final activeKeys = <String>{};
+    for (final entry in _linkIdByPeer.entries) {
+      final key =
+          _linksById[entry.value]?.peerNodeKeyHex ?? _nodeKeyByPeerId[entry.key];
+      if (key != null && key.isNotEmpty && key != caps.nodeKeyHex) {
+        activeKeys.add(key);
+      }
+    }
+    final sortedActive = activeKeys.toList(growable: false)..sort();
+
+    final visible = <MeshLsaCandidate>[];
+    for (final sp in _scannedByKey.values) {
+      if (sp.nodeKeyHex == caps.nodeKeyHex) continue;
+      if (now.difference(sp.seenAt) > visibleCandidateTtl) continue;
+      visible.add(
+        MeshLsaCandidate(
+          nodeKeyHex: sp.nodeKeyHex,
+          signalTier: sp.signalTier,
+        ),
+      );
+    }
+    visible.sort((a, b) {
+      final tierCmp = b.signalTier.compareTo(a.signalTier);
+      return tierCmp != 0 ? tierCmp : a.nodeKeyHex.compareTo(b.nodeKeyHex);
+    });
+    final cappedVisible = visible.length > MeshTopologySolver.maxLsaVisibleCandidates
+        ? visible.sublist(0, MeshTopologySolver.maxLsaVisibleCandidates)
+        : visible;
+
+    var flags = 0;
+    if (caps.supports2mPhy) flags |= MeshLsaRecord.flag2mPhy;
+    if (caps.supportsL2capCoc) flags |= MeshLsaRecord.flagModernBle;
+    if (localMaxLinks <= 2) flags |= MeshLsaRecord.flagConstrained;
+
+    return MeshLsaRecord(
+      nodeKeyHex: caps.nodeKeyHex,
+      nodeId: myId,
+      seq: _localLsaSeq,
+      maxLinks: localMaxLinks,
+      flags: flags,
+      activeKeys: sortedActive,
+      visibleCandidates: cappedVisible,
+    );
+  }
+
+  static String _lsaSignature(MeshLsaRecord lsa) {
+    final vis = lsa.visibleCandidates
+        .map((c) => '${c.nodeKeyHex}:${c.signalTier}')
+        .join(',');
+    return '${lsa.maxLinks}|${lsa.flags}|${lsa.activeKeys.join(",")}|$vis';
+  }
+
+  bool _refreshLocalLsa({required bool floodImmediately}) {
+    final now = DateTime.now();
+    final draft = _buildLocalLsa(now);
+    if (draft == null) return false;
+    final sig = _lsaSignature(draft);
+    if (sig == _lastLocalLsaSignature &&
+        _lsasByKey.containsKey(draft.nodeKeyHex)) {
+      _lsaSeenAtByKey[draft.nodeKeyHex] = now;
+      return false;
+    }
+    _localLsaSeq++;
+    _lastLocalLsaSignature = sig;
+    final published = MeshLsaRecord(
+      nodeKeyHex: draft.nodeKeyHex,
+      nodeId: draft.nodeId,
+      seq: _localLsaSeq,
+      maxLinks: draft.maxLinks,
+      flags: draft.flags,
+      activeKeys: draft.activeKeys,
+      visibleCandidates: draft.visibleCandidates,
+    );
+    _lsasByKey[published.nodeKeyHex] = published;
+    _lsaSeenAtByKey[published.nodeKeyHex] = now;
+    if (floodImmediately && _linkIdByPeer.isNotEmpty) {
+      unawaited(_floodLsasToPeers(<MeshLsaRecord>[published]));
+    }
+    return true;
+  }
+
+  List<MeshLsaRecord> _ingestRemoteLsas(
+    List<MeshLsaRecord> incoming,
+    DateTime now,
+  ) {
+    if (incoming.isEmpty) return const <MeshLsaRecord>[];
+    final localKey = _localCaps?.nodeKeyHex ?? '';
+    final updated = <MeshLsaRecord>[];
+    for (final lsa in incoming) {
+      if (lsa.nodeKeyHex.isEmpty || lsa.nodeKeyHex == localKey) continue;
+      if (lsa.nodeId.isNotEmpty) {
+        _peerIdByNodeKey[lsa.nodeKeyHex] = lsa.nodeId;
+        _nodeKeyByPeerId[lsa.nodeId] = lsa.nodeKeyHex;
+        final sp = _scannedByKey[lsa.nodeKeyHex];
+        if (sp != null && sp.resolvedNodeId == null) {
+          sp.resolvedNodeId = lsa.nodeId;
+        }
+      }
+      final existing = _lsasByKey[lsa.nodeKeyHex];
+      if (existing != null && lsa.seq <= existing.seq) {
+        if (lsa.seq == existing.seq) {
+          _lsaSeenAtByKey[lsa.nodeKeyHex] = now;
+        }
+        continue;
+      }
+      _lsasByKey[lsa.nodeKeyHex] = lsa;
+      _lsaSeenAtByKey[lsa.nodeKeyHex] = now;
+      updated.add(lsa);
+    }
+
+    // Mirror active LSA adjacency into `meshTopology` & `networkLastSeen` so multi-hop
+    // peers beyond 2 hops appear accurately in presence & `/peers`.
+    if (updated.isNotEmpty) {
+      for (final lsa in updated) {
+        final originId = lsa.nodeId.isNotEmpty
+            ? lsa.nodeId
+            : _peerIdByNodeKey[lsa.nodeKeyHex];
+        if (originId == null || originId.isEmpty || originId == _localNodeId) {
+          continue;
+        }
+        networkLastSeen[originId] = now;
+        final neighborIds = <String>{};
+        for (final k in lsa.activeKeys) {
+          final nid = _peerIdByNodeKey[k];
+          if (nid != null && nid.isNotEmpty && nid != _localNodeId) {
+            neighborIds.add(nid);
+            networkLastSeen[nid] = now;
+          }
+        }
+        meshTopology[originId] = neighborIds;
+      }
+    }
+    return updated;
+  }
+
+  bool _pruneExpiredLsas(DateTime now) {
+    final localKey = _localCaps?.nodeKeyHex ?? '';
+    var removedAny = false;
+    final stale = <String>[];
+    for (final entry in _lsaSeenAtByKey.entries) {
+      if (entry.key == localKey) continue;
+      if (now.difference(entry.value) > lsaExpiry) {
+        stale.add(entry.key);
+      }
+    }
+    for (final k in stale) {
+      _lsaSeenAtByKey.remove(k);
+      _lsasByKey.remove(k);
+      removedAny = true;
+    }
+    return removedAny;
+  }
+
+  List<MeshLsaRecord> _activeLsaSnapshot() {
+    final now = DateTime.now();
+    _pruneExpiredLsas(now);
+    _refreshLocalLsa(floodImmediately: false);
+    final list = _lsasByKey.values.toList(growable: false)
+      ..sort((a, b) => a.nodeKeyHex.compareTo(b.nodeKeyHex));
+    return list;
+  }
+
+  Future<void> _floodLsasToPeers(
+    List<MeshLsaRecord> lsas, {
+    Set<String> excludePeerIds = const <String>{},
+  }) async {
+    if (!_running || lsas.isEmpty || _linkIdByPeer.isEmpty) return;
+    final targets = [
+      for (final p in _linkIdByPeer.keys)
+        if (!excludePeerIds.contains(p)) p,
+    ];
+    if (targets.isEmpty) return;
+    final db = await getDatabase();
+    final localHash = await db.getDatabaseHash();
+    final localDeepHash = db.freshDeepDigest?.hash ?? 0;
+    final frame = MeshV2Codec.encodeGossip(
+      dbHash64: localHash,
+      deepHash64: localDeepHash,
+      neighbors: currentDirectNeighborIds,
+      peerHashes: const <String, ({int hash, int observedAtMs})>{},
+      lsas: lsas,
+    );
+    await transport.broadcastFrame(
+      payload: frame,
+      excludePeerIds: excludePeerIds,
+      highPriority: true,
+    );
+  }
+
+  MeshTopologyPlan? _ensureTopologyPlan() {
+    if (_topologyPlan != null) return _topologyPlan;
+    return _recomputeTopologyPlan();
+  }
+
+  MeshTopologyPlan? _recomputeTopologyPlan() {
+    final localKey = _localCaps?.nodeKeyHex;
+    if (localKey == null || localKey.isEmpty) return null;
+    if (!_lsasByKey.containsKey(localKey)) {
+      _refreshLocalLsa(floodImmediately: false);
+    }
+    final plan = MeshTopologySolver.solve(
+      localNodeKeyHex: localKey,
+      lsas: _lsasByKey,
+      knownNodeIdsByKey: _peerIdByNodeKey,
+      defaultCapacity: MeshTopologySolver.defaultMaxLinks,
+      hardCapacityCap: MeshTopologySolver.emergencyHardCap,
+    );
+    _topologyPlan = plan;
+
+    // Cancel pending drops for any link that re-entered the canonical target overlay.
+    _edgesPendingDrop.removeWhere((k, _) => plan.desiredNeighbors.contains(k));
+    onPresenceChanged?.call();
+    return plan;
+  }
+
+  void _dialDesiredPeers() {
+    if (!_running) return;
     final now = DateTime.now();
     for (final sp in List<_ScannedPeer>.of(_scannedByKey.values)) {
-      if (now.difference(sp.seenAt).inSeconds > 15) continue;
+      if (now.difference(sp.seenAt) > visibleCandidateTtl) continue;
       final adv = MeshV2Advert(
         macAddress: sp.macAddress,
         rssi: sp.rssi,
@@ -1423,6 +1976,91 @@ class MeshV2SyncEngine {
         caps: sp.caps,
       );
       _maybeConnectScannedPeer(sp, adv, now);
+    }
+  }
+
+  /// Make-before-break teardown of active edges outside the canonical deterministic overlay.
+  Future<void> _reconcileTopologyDrops() async {
+    if (!_running) return;
+    final localCaps = _localCaps;
+    final plan = _ensureTopologyPlan();
+    if (localCaps == null || plan == null || localCaps.nodeKeyHex.isEmpty) return;
+
+    final localKey = localCaps.nodeKeyHex;
+    final now = DateTime.now();
+    final db = await getDatabase();
+    final localHash = await db.getDatabaseHash();
+
+    for (final entry in List<MapEntry<String, String>>.of(_linkIdByPeer.entries)) {
+      final peerId = entry.key;
+      final link = _linksById[entry.value];
+      if (link == null) continue;
+      final peerKey = link.peerNodeKeyHex ?? _nodeKeyByPeerId[peerId];
+      if (peerKey == null || peerKey.isEmpty) continue;
+
+      if (plan.desiredNeighbors.contains(peerKey)) {
+        _edgesPendingDrop.remove(peerKey);
+        continue;
+      }
+
+      // 1. Safety invariant: NEVER tear down an edge unless an active alternate path exists!
+      if (!MeshTopologySolver.canSafelyDropEdge(
+        plan.activeEdges,
+        localKey,
+        peerKey,
+      )) {
+        _edgesPendingDrop.remove(peerKey);
+        continue;
+      }
+
+      // 2. Make-before-break: ensure any desired peer that we can locally reach is up first
+      // (unless we're strictly over localMaxLinks and need to free a slot).
+      final waitingOnDesiredMake = plan.edgesToAdd.any((wantedKey) {
+        final sp = _scannedByKey[wantedKey];
+        return sp != null && now.difference(sp.seenAt) <= visibleCandidateTtl;
+      });
+      if (waitingOnDesiredMake && _linkIdByPeer.length <= localMaxLinks) {
+        continue;
+      }
+
+      final firstOutsideAt = _edgesPendingDrop.putIfAbsent(peerKey, () => now);
+      final elapsed = now.difference(firstOutsideAt);
+
+      // 3. Do not interrupt an active bulk catch-up batch (safety cap 6s prevents permanent leak).
+      final sync = _peerSync[peerId];
+      final syncing = (sync?.bulkInFlight ?? false) ||
+          (sync?.remoteDbHash64 != null &&
+              sync!.remoteDbHash64 != localHash &&
+              elapsed < const Duration(seconds: 6));
+      if (syncing) continue;
+
+      // 4. Elected initiator drops at `reconfigDropGrace`; responder waits +1.5s fallback so
+      // only one side tears down the superseded link cleanly.
+      final peerLsa = _lsasByKey[peerKey];
+      final peerModern = peerLsa?.supportsModernBle ?? localCaps.supportsL2capCoc;
+      final elected = MeshV2Advert.shouldInitiate(
+        localNodeKeyHex: localKey,
+        remoteNodeKeyHex: peerKey,
+        localSupportsL2cap: localCaps.supportsL2capCoc,
+        remoteSupportsL2cap: peerModern,
+      );
+      final requiredGrace = elected
+          ? reconfigDropGrace
+          : reconfigDropGrace + const Duration(milliseconds: 1500);
+      if (elapsed < requiredGrace) continue;
+
+      _edgesPendingDrop.remove(peerKey);
+      debugPrint(
+        '🔀 [V2-TOPO] Smoothly dropping superseded edge $localKey<->$peerKey '
+        '(active=${_linkIdByPeer.length} target=${plan.desiredNeighbors.length})',
+      );
+      await transport.disconnectPeer(
+        linkId: link.linkId,
+        peerNodeId: peerId,
+        reason: 'topology_reconfig',
+      );
+      // Drop at most one superseded edge per tick so activeEdges updates cleanly across LSAs.
+      break;
     }
   }
 

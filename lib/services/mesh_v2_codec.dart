@@ -3,6 +3,7 @@ import 'dart:io' show zlib;
 import 'dart:typed_data';
 
 import 'mesh_payload_limits.dart';
+import 'mesh_topology_solver.dart';
 
 /// Compact binary wire codec for Meshenger v2 pure-Bluetooth streaming.
 ///
@@ -53,6 +54,7 @@ class MeshV2Codec {
     required Map<String, String> versionVector,
     required Uint8List windowBuckets,
     Uint8List? deepBuckets,
+    List<MeshLsaRecord> lsas = const <MeshLsaRecord>[],
   }) {
     final w = _BinWriter();
     w.writeId(senderId);
@@ -62,6 +64,9 @@ class MeshV2Codec {
     w.writeVector(versionVector);
     w.writeBytes(windowBuckets);
     w.writeBytes(deepBuckets ?? Uint8List(0));
+    if (lsas.isNotEmpty) {
+      w.writeLsaList(lsas);
+    }
     return _wrapFrame(frameHello, w.takeBytes());
   }
 
@@ -135,6 +140,7 @@ class MeshV2Codec {
     required int deepHash64,
     required List<String> neighbors,
     required Map<String, ({int hash, int observedAtMs})> peerHashes,
+    List<MeshLsaRecord> lsas = const <MeshLsaRecord>[],
   }) {
     final w = _BinWriter();
     w.writeUint64(dbHash64);
@@ -145,6 +151,9 @@ class MeshV2Codec {
       w.writeId(entry.key);
       w.writeUint64(entry.value.hash);
       w.writeInt64(entry.value.observedAtMs);
+    }
+    if (lsas.isNotEmpty) {
+      w.writeLsaList(lsas);
     }
     return _wrapFrame(frameGossip, w.takeBytes());
   }
@@ -178,6 +187,7 @@ class MeshV2Codec {
         final vector = r.readVector();
         final windowBuckets = r.readBytes();
         final deepBucketsRaw = r.readBytes();
+        final lsas = r.hasRemaining ? r.readLsaList() : const <MeshLsaRecord>[];
         return V2HelloFrame(
           senderId: senderId,
           dbHash64: dbHash64,
@@ -186,6 +196,7 @@ class MeshV2Codec {
           versionVector: vector,
           windowBuckets: windowBuckets,
           deepBuckets: deepBucketsRaw.isEmpty ? null : deepBucketsRaw,
+          lsas: lsas,
         );
       case frameLivePush:
         final batchId = r.readUint32();
@@ -248,11 +259,13 @@ class MeshV2Codec {
           final ts = r.readInt64();
           peerHashes[id] = (hash: h, observedAtMs: ts);
         }
+        final lsas = r.hasRemaining ? r.readLsaList() : const <MeshLsaRecord>[];
         return V2GossipFrame(
           dbHash64: dbHash64,
           deepHash64: deepHash64,
           neighbors: neighbors,
           peerHashes: peerHashes,
+          lsas: lsas,
         );
       default:
         throw FormatException('Unknown v2 frame type: $type');
@@ -303,6 +316,7 @@ final class V2HelloFrame extends V2Frame {
     required this.versionVector,
     required this.windowBuckets,
     this.deepBuckets,
+    this.lsas = const <MeshLsaRecord>[],
   });
 
   final String senderId;
@@ -312,6 +326,7 @@ final class V2HelloFrame extends V2Frame {
   final Map<String, String> versionVector;
   final Uint8List windowBuckets;
   final Uint8List? deepBuckets;
+  final List<MeshLsaRecord> lsas;
 }
 
 final class V2LivePushFrame extends V2Frame {
@@ -378,12 +393,14 @@ final class V2GossipFrame extends V2Frame {
     required this.deepHash64,
     required this.neighbors,
     required this.peerHashes,
+    this.lsas = const <MeshLsaRecord>[],
   });
 
   final int dbHash64;
   final int deepHash64;
   final List<String> neighbors;
   final Map<String, ({int hash, int observedAtMs})> peerHashes;
+  final List<MeshLsaRecord> lsas;
 }
 
 class _BoundedSink extends ByteConversionSink {
@@ -511,6 +528,52 @@ class _BinWriter {
     for (final entry in vector.entries) {
       writeId(entry.key);
       writeString(entry.value);
+    }
+  }
+
+  void writeNodeKey8(String keyHex) {
+    if (keyHex.length == 16) {
+      for (var i = 0; i < 16; i += 2) {
+        final hi = _hexNibble(keyHex.codeUnitAt(i));
+        final lo = _hexNibble(keyHex.codeUnitAt(i + 1));
+        if (hi < 0 || lo < 0) {
+          throw FormatException('Invalid nodeKeyHex: $keyHex');
+        }
+        _b.addByte((hi << 4) | lo);
+      }
+      return;
+    }
+    throw FormatException('nodeKeyHex must be 16 hex chars: $keyHex');
+  }
+
+  void writeLsaList(List<MeshLsaRecord> lsas) {
+    final capped = lsas.length > MeshPayloadLimits.maxPeers
+        ? lsas.sublist(0, MeshPayloadLimits.maxPeers)
+        : lsas;
+    writeVarUint(capped.length);
+    for (final lsa in capped) {
+      writeNodeKey8(lsa.nodeKeyHex);
+      writeId(lsa.nodeId);
+      writeVarUint(lsa.seq);
+      writeByte(lsa.maxLinks.clamp(1, 15));
+      writeByte(lsa.flags & 0xFF);
+      final activeCapped = lsa.activeKeys.length > 16
+          ? lsa.activeKeys.sublist(0, 16)
+          : lsa.activeKeys;
+      writeVarUint(activeCapped.length);
+      for (final k in activeCapped) {
+        writeNodeKey8(k);
+      }
+      final visCapped =
+          lsa.visibleCandidates.length > MeshTopologySolver.maxLsaVisibleCandidates
+              ? lsa.visibleCandidates
+                  .sublist(0, MeshTopologySolver.maxLsaVisibleCandidates)
+              : lsa.visibleCandidates;
+      writeVarUint(visCapped.length);
+      for (final c in visCapped) {
+        writeNodeKey8(c.nodeKeyHex);
+        writeByte(c.signalTier.clamp(1, 3));
+      }
     }
   }
 
@@ -681,10 +744,67 @@ class _BinReader {
   final ByteData _view;
   int _offset = 0;
 
+  bool get hasRemaining => _offset < _bytes.length;
+
   void _require(int n) {
     if (_offset + n > _bytes.length) {
       throw const FormatException('Unexpected end of v2 binary frame');
     }
+  }
+
+  String readNodeKey8() {
+    _require(8);
+    final sb = StringBuffer();
+    for (var i = 0; i < 8; i++) {
+      sb.write((_bytes[_offset + i] & 0xFF).toRadixString(16).padLeft(2, '0'));
+    }
+    _offset += 8;
+    return sb.toString();
+  }
+
+  List<MeshLsaRecord> readLsaList() {
+    final count = readVarUint();
+    if (count > MeshPayloadLimits.maxPeers) {
+      throw const FormatException('Too many LSA records in frame');
+    }
+    final out = <MeshLsaRecord>[];
+    for (var i = 0; i < count; i++) {
+      final keyHex = readNodeKey8();
+      final nodeId = readId();
+      final seq = readVarUint();
+      final maxLinks = readByte().clamp(1, 15);
+      final flags = readByte();
+      final activeCount = readVarUint();
+      if (activeCount > 32) {
+        throw const FormatException('Too many active keys in LSA');
+      }
+      final activeKeys = <String>[
+        for (var j = 0; j < activeCount; j++) readNodeKey8(),
+      ];
+      final visCount = readVarUint();
+      if (visCount > 64) {
+        throw const FormatException('Too many visible candidates in LSA');
+      }
+      final visible = <MeshLsaCandidate>[
+        for (var j = 0; j < visCount; j++)
+          MeshLsaCandidate(
+            nodeKeyHex: readNodeKey8(),
+            signalTier: readByte().clamp(1, 3),
+          ),
+      ];
+      out.add(
+        MeshLsaRecord(
+          nodeKeyHex: keyHex,
+          nodeId: nodeId,
+          seq: seq,
+          maxLinks: maxLinks,
+          flags: flags,
+          activeKeys: activeKeys,
+          visibleCandidates: visible,
+        ),
+      );
+    }
+    return out;
   }
 
   int readByte() {

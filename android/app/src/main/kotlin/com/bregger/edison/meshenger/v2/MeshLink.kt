@@ -19,8 +19,7 @@ import kotlin.concurrent.withLock
 /**
  * Unified full-duplex framed Bluetooth link used by [MeshTransportManager].
  * Concrete implementations back this with either a kernel-buffered [BluetoothSocket]
- * (BLE L2CAP CoC / Bluetooth Classic EDR RFCOMM) or a native [GattReliableChannel]
- * over persistent 2M PHY BLE GATT.
+ * (BLE L2CAP CoC) or a native [GattReliableChannel] over persistent 2M PHY BLE GATT.
  */
 interface MeshLink {
   val linkId: String
@@ -45,7 +44,7 @@ interface MeshLink {
 
 /**
  * Length-prefixed full-duplex stream link over a [BluetoothSocket]
- * (BLE L2CAP CoC on API 29+ or Bluetooth Classic EDR RFCOMM).
+ * (BLE L2CAP CoC on API 29+).
  */
 class StreamMeshLink(
   override val remoteAddress: String,
@@ -67,8 +66,8 @@ class StreamMeshLink(
 
   @Volatile override var peerNodeId: String? = null
   @Volatile override var peerNodeKeyHex: String? = null
-  @Volatile override var txPhy: Int = if (bearerRank == MeshV2Policy.BEARER_RFCOMM) 0 else 1
-  @Volatile override var rxPhy: Int = if (bearerRank == MeshV2Policy.BEARER_RFCOMM) 0 else 1
+  @Volatile override var txPhy: Int = 1
+  @Volatile override var rxPhy: Int = 1
   @Volatile override var mtu: Int = try {
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
       socket.maxTransmitPacketSize

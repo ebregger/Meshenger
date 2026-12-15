@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -50,13 +49,12 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * High-throughput, low-latency Pure-Bluetooth v2 transport engine.
+ * High-throughput, low-latency Pure-BLE v2 transport engine (zero pairing prompts).
  *
- * Maintains persistent, full-duplex, multi-peer links over the highest-bandwidth
- * pure-Bluetooth bearer available for each peer pair:
- *  1. Bluetooth Classic EDR RFCOMM (for already-bonded Android phones, ~200-280 KB/s)
- *  2. BLE L2CAP CoC (API 29+ zero-pairing over BLE RPA + 2M PHY boost, ~100-170 KB/s)
- *  3. Persistent Multi-Link Pipelined 2M PHY BLE GATT (API 24+ universal, ~60-120 KB/s)
+ * Maintains persistent, full-duplex, multi-peer links over pure unbonded BLE:
+ *  1. Persistent Multi-Link Pipelined 2M PHY / DLE-aligned BLE GATT (~85-92 KB/s on BLE 5.0+,
+ *     gracefully adapts MTU & RX credits down to BLE 4.2 / Android 7 constrained devices)
+ *  2. BLE L2CAP CoC (API 29+ fallback)
  */
 @SuppressLint("MissingPermission")
 class MeshTransportManager(
@@ -69,7 +67,6 @@ class MeshTransportManager(
     val WRITE_CHAR_UUID: UUID = UUID.fromString("6b2e8f1a-4c9d-4e7b-b3a5-9f8e7d6c5b4a")
     val NOTIFY_CHAR_UUID: UUID = UUID.fromString("b9168cf8-4d57-466d-a6f6-4be440ce8025")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-    val RFCOMM_UUID: UUID = UUID.fromString("a8c3d9e1-7f4b-4c2a-9e6d-1b8f5a3c2d7e")
 
     private const val MAX_INBOUND_GATT_CLIENTS = 6
     private const val CONNECT_TIMEOUT_MS = 6_000L
@@ -98,7 +95,7 @@ class MeshTransportManager(
   @Volatile private var localL2capPsm: Int = 0
   @Volatile private var supports2mPhy: Boolean = false
   @Volatile private var supportsL2capCoc: Boolean = false
-  @Volatile private var supportsClassicEdr: Boolean = false
+  @Volatile private var recommendedMaxLinks: Int = 4
 
   // BLE GATT Server + Advertiser state
   @Volatile private var gattServer: BluetoothGattServer? = null
@@ -110,11 +107,9 @@ class MeshTransportManager(
   @Volatile private var legacyAdvertiseSettings: AdvertiseSettings? = null
   private var pendingAdvUpdateRunnable: Runnable? = null
 
-  // L2CAP CoC & Classic RFCOMM server sockets
+  // L2CAP CoC server socket (API 29+ fallback)
   @Volatile private var l2capServerSocket: BluetoothServerSocket? = null
   @Volatile private var l2capAcceptThread: Thread? = null
-  @Volatile private var rfcommServerSocket: BluetoothServerSocket? = null
-  @Volatile private var rfcommAcceptThread: Thread? = null
 
   // Real BluetoothDevice cache captured directly from ScanResult.device (preserves LE address type!)
   private val scannedDevicesByMac = ConcurrentHashMap<String, BluetoothDevice>()
@@ -124,7 +119,6 @@ class MeshTransportManager(
   private val linkByPeerNodeId = ConcurrentHashMap<String, MeshLink>()
   private val serverSessionsByMac = ConcurrentHashMap<String, GattServerSession>()
   private val connectingPeers = ConcurrentHashMap<String, Long>()
-  private val nonMeshBondedMacs = ConcurrentHashMap<String, Long>()
   private val l2capFailureCounts = ConcurrentHashMap<String, Int>()
 
   // Serializes ONLY the brief HCI LE_Create_Connection initiation phase (never data transfer!).
@@ -216,14 +210,16 @@ class MeshTransportManager(
     resetting.set(false)
     supports2mPhy = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && btAdapter.isLe2MPhySupported
     supportsL2capCoc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+    recommendedMaxLinks = when {
+      !supports2mPhy || Build.VERSION.SDK_INT < Build.VERSION_CODES.O -> 2
+      Build.VERSION.SDK_INT <= Build.VERSION_CODES.P -> 3
+      else -> 4
+    }
 
     // 1. Start BLE L2CAP CoC server (API 29+) so we have the dynamic PSM before advertising.
     startL2capServer(btAdapter)
 
-    // 2. Start Bluetooth Classic EDR RFCOMM server (optional upgrade for bonded phones).
-    startRfcommServer(btAdapter)
-
-    // 3. Start multi-client BluetoothGattServer; start advertising once onServiceAdded fires.
+    // 2. Start multi-client BluetoothGattServer; start advertising once onServiceAdded fires.
     startGattServerAndAdvertise(btAdapter, onReady, onError)
   }
 
@@ -235,7 +231,7 @@ class MeshTransportManager(
       "l2capPsm" to localL2capPsm,
       "supports2mPhy" to supports2mPhy,
       "supportsL2capCoc" to supportsL2capCoc,
-      "supportsClassicEdr" to supportsClassicEdr,
+      "recommendedMaxLinks" to recommendedMaxLinks,
       "sdkInt" to Build.VERSION.SDK_INT,
     )
   }
@@ -244,9 +240,15 @@ class MeshTransportManager(
     var flags = 0
     if (supports2mPhy) flags = flags or MeshV2Policy.CAP_2M_PHY
     if (supportsL2capCoc && localL2capPsm > 0) flags = flags or MeshV2Policy.CAP_L2CAP_COC
-    if (supportsClassicEdr) flags = flags or MeshV2Policy.CAP_CLASSIC_EDR
+    if (recommendedMaxLinks <= 2) flags = flags or MeshV2Policy.CAP_CONSTRAINED
     if (serverSessionsByMac.size >= MAX_INBOUND_GATT_CLIENTS) flags = flags or MeshV2Policy.CAP_SLOTS_FULL
     return flags
+  }
+
+  private fun localRxCredits(): Int = when {
+    !supports2mPhy || Build.VERSION.SDK_INT < Build.VERSION_CODES.O -> 8
+    Build.VERSION.SDK_INT <= Build.VERSION_CODES.P -> GattReliableChannel.LEGACY_RX_CREDITS
+    else -> GattReliableChannel.DEFAULT_RX_CREDITS
   }
 
   private fun startL2capServer(btAdapter: BluetoothAdapter) {
@@ -293,93 +295,6 @@ class MeshTransportManager(
       Log.w(TAG, "[L2CAP] Could not open L2CAP CoC server: ${t.message}")
       localL2capPsm = 0
       supportsL2capCoc = false
-    }
-  }
-
-  private fun startRfcommServer(btAdapter: BluetoothAdapter) {
-    if (rfcommServerSocket != null) return
-    try {
-      val server = btAdapter.listenUsingInsecureRfcommWithServiceRecord("MeshengerV2", RFCOMM_UUID)
-      rfcommServerSocket = server
-      supportsClassicEdr = true
-      Log.i(TAG, "[RFCOMM] Listening on insecure Classic EDR RFCOMM uuid=$RFCOMM_UUID")
-      trace("V2_RFCOMM_SERVER_STARTED", mapOf("UUID" to RFCOMM_UUID.toString()))
-
-      val thread = Thread({
-        while (!resetting.get() && !destroyed.get()) {
-          val socket = try {
-            server.accept()
-          } catch (e: IOException) {
-            if (!resetting.get() && !destroyed.get()) {
-              Log.w(TAG, "[RFCOMM] accept ended: ${e.message}")
-            }
-            break
-          }
-          val addr = try { socket.remoteDevice?.address ?: "unknown" } catch (_: Throwable) { "unknown" }
-          Log.i(TAG, "[RFCOMM] Accepted inbound Classic EDR RFCOMM from $addr")
-          val link = StreamMeshLink(
-            remoteAddress = addr,
-            bearerRank = MeshV2Policy.BEARER_RFCOMM,
-            isOutbound = false,
-            socket = socket,
-            onFrameReceived = ::handleIncomingFrame,
-            onClosed = ::handleLinkClosed,
-          )
-          registerAndStartLink(link)
-        }
-      }, "MeshV2RfcommAccept").apply { isDaemon = true }
-      rfcommAcceptThread = thread
-      thread.start()
-    } catch (t: Throwable) {
-      Log.w(TAG, "[RFCOMM] Could not open Classic EDR RFCOMM server: ${t.message}")
-      supportsClassicEdr = false
-    }
-  }
-
-  /**
-   * Probes only already-bonded Android phones (Major.PHONE) over insecure Classic EDR RFCOMM.
-   * Audio peripherals, watches, speakers, and cars are strictly excluded.
-   */
-  fun probeBondedPhonesOverEdr() {
-    if (!supportsClassicEdr || !started.get() || resetting.get()) return
-    val btAdapter = adapter ?: return
-    connectExecutor.execute {
-      val bonded = try { btAdapter.bondedDevices.orEmpty() } catch (_: Throwable) { emptySet() }
-      val now = SystemClock.elapsedRealtime()
-      for (device in bonded) {
-        if (resetting.get() || destroyed.get()) break
-        val major = try { device.bluetoothClass?.majorDeviceClass } catch (_: Throwable) { null }
-        if (major != BluetoothClass.Device.Major.PHONE) continue
-        val addr = device.address?.uppercase() ?: continue
-        val skipUntil = nonMeshBondedMacs[addr]
-        if (skipUntil != null && now < skipUntil) continue
-        if (linksById.values.any { it.bearerRank == MeshV2Policy.BEARER_RFCOMM && it.remoteAddress.equals(addr, ignoreCase = true) }) {
-          continue
-        }
-        val key = "rfcomm:$addr"
-        if (connectingPeers.putIfAbsent(key, now) != null) continue
-        connectExecutor.execute {
-          try {
-            val socket = device.createInsecureRfcommSocketToServiceRecord(RFCOMM_UUID)
-            socket.connect()
-            Log.i(TAG, "[RFCOMM] Connected outbound Classic EDR RFCOMM to bonded phone $addr")
-            val link = StreamMeshLink(
-              remoteAddress = addr,
-              bearerRank = MeshV2Policy.BEARER_RFCOMM,
-              isOutbound = true,
-              socket = socket,
-              onFrameReceived = ::handleIncomingFrame,
-              onClosed = ::handleLinkClosed,
-            )
-            registerAndStartLink(link)
-          } catch (_: Throwable) {
-            // Bonded phone is unreachable or not running Meshenger; don't re-probe for 5 min.
-            nonMeshBondedMacs[addr] = SystemClock.elapsedRealtime() + 300_000L
-          } finally {
-            connectingPeers.remove(key)
-          }
-        }
-      }
     }
   }
 
@@ -492,11 +407,7 @@ class MeshTransportManager(
             }
           },
           onClosed = ::handleLinkClosed,
-          rxWindowCredits = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            GattReliableChannel.LEGACY_RX_CREDITS
-          } else {
-            GattReliableChannel.DEFAULT_RX_CREDITS
-          },
+          rxWindowCredits = localRxCredits(),
           extraStats = {
             val cnt = rawNotifyCount.get()
             mapOf(
@@ -563,7 +474,6 @@ class MeshTransportManager(
         gattServiceReady = true
         started.set(true)
         startAdvertising(btAdapter)
-        probeBondedPhonesOverEdr()
         onReady(localCapabilitiesMap(btAdapter))
       }
     }
@@ -594,6 +504,9 @@ class MeshTransportManager(
           serverSessionsByMac[macUpper] = session
           Log.d(TAG, "[SERVER] Client connected $macUpper (active=${serverSessionsByMac.size})")
           trace("V2_SERVER_CONNECTED", mapOf("MAC" to macUpper, "ACTIVE" to serverSessionsByMac.size))
+          if (serverSessionsByMac.size >= MAX_INBOUND_GATT_CLIENTS) {
+            scheduleScanResponseRefresh()
+          }
           // Only request 2M PHY from the GATT server side when this connection is truly inbound
           // (avoid colliding with our own outbound client's setPreferredPhy LMP procedure).
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && supports2mPhy && !outboundMacs.contains(macUpper)) {
@@ -607,10 +520,14 @@ class MeshTransportManager(
             } catch (_: Throwable) {}
           }
         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+          val wasFull = serverSessionsByMac.size >= MAX_INBOUND_GATT_CLIENTS
           val session = serverSessionsByMac.remove(macUpper)
           if (session != null) {
             Log.d(TAG, "[SERVER] Client disconnected $macUpper status=$status (active=${serverSessionsByMac.size})")
             session.markDisconnected("gatt_server_disconnected_$status")
+            if (wasFull && serverSessionsByMac.size < MAX_INBOUND_GATT_CLIENTS) {
+              scheduleScanResponseRefresh()
+            }
           }
         }
       }
@@ -839,6 +756,10 @@ class MeshTransportManager(
   fun updateAdvertiserHash(newHashBytes: ByteArray) {
     if (newHashBytes.isEmpty()) return
     currentDbHash = newHashBytes.copyOf()
+    scheduleScanResponseRefresh()
+  }
+
+  private fun scheduleScanResponseRefresh() {
     if (!started.get() || resetting.get()) return
     pendingAdvUpdateRunnable?.let(mainHandler::removeCallbacks)
     val task = Runnable {
@@ -1341,11 +1262,7 @@ class MeshTransportManager(
             try { g.close() } catch (_: Throwable) {}
           },
           onClosed = ::handleLinkClosed,
-          rxWindowCredits = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            GattReliableChannel.LEGACY_RX_CREDITS
-          } else {
-            GattReliableChannel.DEFAULT_RX_CREDITS
-          },
+          rxWindowCredits = localRxCredits(),
           extraStats = {
             val cnt = rawWriteCount.get()
             mapOf(
@@ -1586,6 +1503,21 @@ class MeshTransportManager(
     }
   }
 
+  /**
+   * Cleanly closes an active link (used by deterministic make-before-break topology
+   * reconfiguration once replacement paths are established).
+   */
+  fun disconnectPeer(linkId: String?, peerNodeId: String?, reason: String): Boolean {
+    val target = when {
+      !linkId.isNullOrEmpty() -> linksById[linkId]
+      !peerNodeId.isNullOrEmpty() -> linkByPeerNodeId[peerNodeId]
+      else -> null
+    } ?: return false
+    Log.i(TAG, "[LINK] Closing ${target.bearerName}(${target.linkId}) peer=${target.peerNodeId} reason=$reason")
+    target.close(reason)
+    return true
+  }
+
   fun sendFrame(
     linkId: String?,
     peerNodeId: String?,
@@ -1634,7 +1566,7 @@ class MeshTransportManager(
       "l2capPsm" to localL2capPsm,
       "supports2mPhy" to supports2mPhy,
       "supportsL2capCoc" to supportsL2capCoc,
-      "supportsClassicEdr" to supportsClassicEdr,
+      "recommendedMaxLinks" to recommendedMaxLinks,
       "activeLinkCount" to links.size,
       "boundPeerCount" to linkByPeerNodeId.size,
       "links" to links,
@@ -1793,12 +1725,10 @@ class MeshTransportManager(
       legacyAdvertiseCallback = null
     } catch (_: Throwable) {}
 
-    // Close L2CAP, RFCOMM, and GATT servers.
+    // Close L2CAP and GATT servers.
     try { l2capServerSocket?.close() } catch (_: Throwable) {}
     l2capServerSocket = null
     localL2capPsm = 0
-    try { rfcommServerSocket?.close() } catch (_: Throwable) {}
-    rfcommServerSocket = null
     try { gattServer?.close() } catch (_: Throwable) {}
     gattServer = null
 

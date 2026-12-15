@@ -76,7 +76,7 @@ class _FakeV2Transport implements MeshV2TransportClient {
     l2capPsm: 0x0081,
     supports2mPhy: true,
     supportsL2capCoc: true,
-    supportsClassicEdr: false,
+    recommendedMaxLinks: 4,
     sdkInt: 35,
   );
 
@@ -105,6 +105,43 @@ class _FakeV2Transport implements MeshV2TransportClient {
   }) async {
     _peerToLink[peerNodeId] = linkId;
     _linkToPeer[linkId] = peerNodeId;
+    return true;
+  }
+
+  @override
+  Future<bool> disconnectPeer({
+    String? linkId,
+    String? peerNodeId,
+    String reason = 'topology_reconfig',
+  }) async {
+    final lid = linkId ?? (peerNodeId != null ? _peerToLink[peerNodeId] : null);
+    if (lid == null) return false;
+    final wire = _wire.remove(lid);
+    final pid = _linkToPeer.remove(lid) ?? peerNodeId ?? '';
+    if (pid.isNotEmpty) _peerToLink.remove(pid);
+    if (wire != null) {
+      wire.peer._wire.remove(wire.remoteLinkId);
+      final backPid = wire.peer._linkToPeer.remove(wire.remoteLinkId) ?? '';
+      if (backPid.isNotEmpty) wire.peer._peerToLink.remove(backPid);
+      wire.peer._emit(
+        V2LinkDownEvent(
+          linkId: wire.remoteLinkId,
+          peerNodeId: backPid,
+          macAddress: 'AA:BB:CC:DD:EE:FF',
+          bearer: 'ble_gatt',
+          reason: reason,
+        ),
+      );
+    }
+    _emit(
+      V2LinkDownEvent(
+        linkId: lid,
+        peerNodeId: pid,
+        macAddress: 'AA:BB:CC:DD:EE:FF',
+        bearer: 'ble_gatt',
+        reason: reason,
+      ),
+    );
     return true;
   }
 
