@@ -130,6 +130,30 @@ class OfferReplyPlanner {
     );
   }
 
+  /// Keep mixed frames eligible to relay their live messages. A repaired
+  /// history row on its own should not trigger another urgent transfer.
+  static Map<String, dynamic> liveChangeset(
+    Map<dynamic, dynamic> envelope,
+    Map<String, dynamic> changeset,
+  ) {
+    final ids = envelope[BleDiscoveryService.piggybackRepairIdsKey];
+    final messages = changeset['messages'];
+    if (ids is! List ||
+        ids.isEmpty ||
+        ids.length > BleDiscoveryService.urgentRepairRows ||
+        messages is! List) {
+      return changeset;
+    }
+    final repairIds = ids.whereType<String>().toSet();
+    return {
+      ...changeset,
+      'messages': [
+        for (final row in messages)
+          if (row is Map && !repairIds.contains(row['msg_id'])) row,
+      ],
+    };
+  }
+
   /// Rows received as a gap fill are old news to everyone else, so they are
   /// not relayed on as live messages.
   static bool shouldRelay({

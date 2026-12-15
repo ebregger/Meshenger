@@ -1336,10 +1336,14 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                 final initiatorChangeset = Map<String, dynamic>.from(
                   initiatorDataRaw,
                 );
+                final liveChangeset = OfferReplyPlanner.liveChangeset(
+                  root,
+                  initiatorChangeset,
+                );
                 final shouldRelayMessages = OfferReplyPlanner.shouldRelay(
                   envelope: root,
                   hasNewerMessages: await db.hasNewerIncomingMessages(
-                    initiatorChangeset,
+                    liveChangeset,
                   ),
                 );
                 final rowCounts = initiatorChangeset.map(
@@ -1389,7 +1393,7 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                 );
                 if (shouldRelayMessages) {
                   remoteMessageIdsToRelay.addAll(
-                    benchmarkMessageIds(initiatorChangeset),
+                    benchmarkMessageIds(liveChangeset),
                   );
                 }
               }
@@ -1430,10 +1434,14 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                   },
                 );
               }
+              Future<Map<String, dynamic>> newestReplyRows() =>
+                  prioritizeNewestForLatency
+                  ? BleDiscoveryService.urgentHandshakeNewest(db, senderId)
+                  : db.getNewestRowsChangeset(maxRows: 8);
               var delta = prioritizeNewestForLatency
                   ? await measureServerSyncStage(
                       'offer_urgent_newest_rows',
-                      () => db.getNewestRowsChangeset(maxRows: 8),
+                      newestReplyRows,
                     )
                   : await measureServerSyncStage(
                       'offer_delta_query',
@@ -1547,7 +1555,7 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                   'offer_hash_repair',
                   () => db.getHashRepairChangeset(peerKey: senderId),
                 ),
-                newestRows: () => db.getNewestRowsChangeset(maxRows: 8),
+                newestRows: newestReplyRows,
               );
               delta = plan.delta;
               final usedRepair = plan.isRepair;
@@ -1628,9 +1636,15 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                 if (usedRepair) BleDiscoveryService.repairFlagKey: true,
                 'data': delta,
               };
-              var outBytes = zlib.encode(
-                utf8.encode(jsonEncode(deltaEnvelope)),
-              );
+              var outBytes = prioritizeNewestForLatency && !usedRepair
+                  ? await BleDiscoveryService.encodeUrgentWindowFrame(
+                      db,
+                      deltaEnvelope,
+                      dataKey: 'data',
+                      peerId: senderId,
+                      remoteBuckets: remoteBuckets,
+                    )
+                  : zlib.encode(utf8.encode(jsonEncode(deltaEnvelope)));
               // Prefer keeping gap-fill rows over fingerprints when over budget.
               var replyComplete = true;
               if (outBytes.length > BleDiscoveryService.maxOfferPushBytes) {
@@ -1795,10 +1809,14 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                 '📥 [SYNC] Merging delta from $senderMac — $totalRows rows across ${changeset.length} tables: $rowCounts',
               );
               if (changeset.isNotEmpty) {
+                final liveChangeset = OfferReplyPlanner.liveChangeset(
+                  root,
+                  changeset,
+                );
                 final shouldRelayMessages = OfferReplyPlanner.shouldRelay(
                   envelope: root,
                   hasNewerMessages: await db.hasNewerIncomingMessages(
-                    changeset,
+                    liveChangeset,
                   ),
                 );
                 traceBenchmarkMessageRows(
@@ -1823,7 +1841,7 @@ class BleNetworkNotifier extends StateNotifier<BleNetworkState> {
                 );
                 if (shouldRelayMessages) {
                   remoteMessageIdsToRelay.addAll(
-                    benchmarkMessageIds(changeset),
+                    benchmarkMessageIds(liveChangeset),
                   );
                 }
               } else {
